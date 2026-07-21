@@ -1,0 +1,45 @@
+{
+  "name": "licentia",
+  "version": "1.0.0",
+  "description": "Licentia — a self-hosted software licensing and anti-fraud authority service",
+  "main": "dist/server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "start:local": "node --env-file=.env dist/server.js",
+    "dev": "tsx watch src/server.ts",
+    "predev": "prisma migrate deploy && prisma generate",
+    "prestart": "prisma migrate deploy",
+    "db:migrate": "prisma migrate dev",
+    "db:generate": "prisma generate",
+    "db:seed": "prisma db seed",
+    "test-health": "node -e \"fetch('http://localhost:3010/health').then(r => r.text()).then(console.log)\"",
+    "generate-keys": "bash scripts/generate-signing-keys.sh",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "^10.2.2",
+    "@prisma/client": "^6.3.0",
+    "fastify": "^5.2.1",
+    "fastify-plugin": "^5.0.1",
+    "ioredis": "^5.11.1",
+    "jose": "^6.2.3",
+    "pino": "^9.2.0",
+    "prisma": "^6.3.0",
+    "prom-client": "^15.1.3",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^4.1.8"
+  },
+  "prisma": {
+    "seed": "tsx prisma/seed.ts"
+  }
+}

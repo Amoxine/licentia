@@ -1,0 +1,212 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Customer {
+  id        String   @id @default(cuid())
+  code      String   @unique
+  name      String
+  status    CustomerStatus @default(ACTIVE)
+
+  licenses  License[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("customers")
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  code        String   @unique
+  name        String
+  description String?
+
+  licenses    License[]
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("products")
+}
+
+model License {
+  id                String        @id @default(cuid())
+  customerId        String
+  productId         String
+
+  keyPrefix         String
+  keyHash           String        @unique
+
+  status            LicenseStatus @default(ACTIVE)
+  edition           LicenseEdition
+
+  validFrom         DateTime
+  validUntil        DateTime
+
+  activationLimit   Int           @default(1)
+  offlineGraceHours Int           @default(72)
+
+  suspendedAt       DateTime?
+  revokedAt         DateTime?
+  revocationReason  String?
+
+  customer          Customer      @relation(fields: [customerId], references: [id])
+  product           Product       @relation(fields: [productId], references: [id])
+
+  entitlements      LicenseEntitlement[]
+  limits            LicenseLimit[]
+  installations     Installation[]
+  leases            LicenseLease[]
+  events            LicenseEvent[]
+
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  @@index([customerId])
+  @@index([productId])
+  @@index([status])
+  @@map("licenses")
+}
+
+model LicenseEntitlement {
+  id         String   @id @default(cuid())
+  licenseId  String
+  feature    String
+  enabled    Boolean  @default(true)
+
+  license    License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([licenseId, feature])
+  @@map("license_entitlements")
+}
+
+model LicenseLimit {
+  id         String   @id @default(cuid())
+  licenseId  String
+  name       String
+  value      Int
+
+  license    License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([licenseId, name])
+  @@map("license_limits")
+}
+
+model Installation {
+  id                  String             @id @default(cuid())
+  licenseId           String
+
+  installationCode    String             @unique
+  publicKey            String
+  publicKeyThumbprint  String
+
+  status              InstallationStatus @default(ACTIVE)
+
+  activatedAt         DateTime           @default(now())
+  lastSeenAt           DateTime?
+  lastIpHash           String?
+  lastVersion          String?
+  lastLeaseSequence    Int                @default(0)
+
+  deactivatedAt        DateTime?
+
+  license              License            @relation(fields: [licenseId], references: [id])
+  leases               LicenseLease[]
+  events               LicenseEvent[]
+
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  @@index([licenseId])
+  @@index([status])
+  @@map("installations")
+}
+
+model LicenseLease {
+  id              String        @id @default(cuid())
+  leaseId         String        @unique
+  licenseId       String
+  installationId  String
+
+  sequence        Int
+  issuedAt        DateTime
+  expiresAt       DateTime
+  revokedAt       DateTime?
+
+  license         License       @relation(fields: [licenseId], references: [id])
+  installation    Installation  @relation(fields: [installationId], references: [id])
+
+  createdAt       DateTime      @default(now())
+
+  @@unique([installationId, sequence])
+  @@index([licenseId])
+  @@index([installationId])
+  @@index([expiresAt])
+  @@map("license_leases")
+}
+
+model LicenseEvent {
+  id              String        @id @default(cuid())
+  licenseId       String?
+  installationId  String?
+
+  type            String
+  severity        EventSeverity
+  metadata        Json?
+
+  license         License?      @relation(fields: [licenseId], references: [id])
+  installation    Installation? @relation(fields: [installationId], references: [id])
+
+  occurredAt      DateTime      @default(now())
+  createdAt       DateTime      @default(now())
+
+  @@index([licenseId])
+  @@index([installationId])
+  @@index([type])
+  @@index([severity])
+  @@index([occurredAt])
+  @@map("license_events")
+}
+
+enum CustomerStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum LicenseStatus {
+  ACTIVE
+  SUSPENDED
+  REVOKED
+  EXPIRED
+}
+
+enum LicenseEdition {
+  STARTER
+  PROFESSIONAL
+  ENTERPRISE
+}
+
+enum InstallationStatus {
+  ACTIVE
+  DEACTIVATED
+  SUSPICIOUS
+  BLOCKED
+}
+
+enum EventSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}

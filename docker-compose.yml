@@ -1,0 +1,97 @@
+services:
+  licentia:
+    build: .
+    image: registry.example/licentia:${LICENTIA_VERSION:-latest}
+    restart: unless-stopped
+    ports:
+      - "3010:3010"
+
+    environment:
+      NODE_ENV: production
+      PORT: 3010
+      HOST: 0.0.0.0
+
+      DATABASE_URL: postgresql://licentia:${LICENTIA_DB_PASSWORD:-postgres}@licentia-db:5432/licentia
+      REDIS_URL: redis://licentia-redis:6379
+
+      LICENSE_ISSUER: https://licentia.example
+      LICENSE_AUDIENCE: qbus-server
+      LICENSE_PRODUCT_CODE: qbus-platform
+
+      LICENSE_SIGNING_PRIVATE_KEY_PATH: /run/secrets/license-private-key.pem
+      LICENSE_SIGNING_PUBLIC_KEY_PATH: /run/secrets/license-public-key.pem
+
+      LICENSE_LEASE_HOURS: 24
+      LICENSE_CHALLENGE_TTL_SECONDS: 300
+      LICENSE_DEFAULT_GRACE_HOURS: 72
+
+    depends_on:
+      licentia-db:
+        condition: service_healthy
+
+    secrets:
+      - license-private-key
+      - license-public-key
+
+    networks:
+      - licentia-network
+
+  licentia-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    user: "70:70"
+    ports:
+      - "5433:5432"
+
+    environment:
+      POSTGRES_DB: licentia
+      POSTGRES_USER: licentia
+      POSTGRES_PASSWORD: ${LICENTIA_DB_PASSWORD:-postgres}
+
+    volumes:
+      - licentia-db-data:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U licentia -d licentia"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+    networks:
+      - licentia-network
+
+  licentia-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    user: "999:999"
+
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes"
+      ]
+
+    volumes:
+      - licentia-redis-data:/data
+
+    networks:
+      - licentia-network
+
+volumes:
+  licentia-db-data:
+  licentia-redis-data:
+
+networks:
+  licentia-network:
+
+secrets:
+  license-private-key:
+    file: ./secrets/license-private-key.pem
+
+  license-public-key:
+    file: ./secrets/license-public-key.pem
