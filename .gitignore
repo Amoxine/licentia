@@ -3,3 +3,7 @@
 .env
 /secrets/
 /*.pem
+
+# OMC operational state (plans/notes are working artifacts, not project source)
+**/.omc/
+!.omc/skills/
