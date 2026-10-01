@@ -3,10 +3,10 @@ import { z } from 'zod';
 import * as crypto from 'crypto';
 import { env } from '../../config/env';
 import { prisma } from '../../shared/infrastructure/database/prisma';
-import {
-  verifyInstallationSignature,
-  signLease
-} from '../../shared/infrastructure/crypto/ed25519.service';
+import { verifyInstallationSignature } from '../../shared/infrastructure/crypto/ed25519.service';
+import { licenseUnusableReason } from '../licenses/license-guard';
+import { issueLease, leaseExpiry } from './lease-issuer';
+import { recordSignal } from '../../shared/signals';
 
 const renewalChallengeSchema = z.object({
   installationId: z.string().min(1),
@@ -100,23 +100,13 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     // Verify lease belongs to installation
     if (lease.installationId !== installation.id) {
-      // Log event
-      await prisma.licenseEvent.create({
-        data: {
-          licenseId: installation.licenseId,
-          installationId: installation.id,
-          type: 'LEASE_INSTALLATION_MISMATCH',
-          severity: 'CRITICAL',
-          metadata: {
-            installationCode: installationId,
-            requestLeaseId: leaseId,
-          },
-        },
-      });
-
-      fastify.metrics.renewalFailure('LEASE_INSTALLATION_MISMATCH');
-      fastify.metrics.recordFraud('LEASE_INSTALLATION_MISMATCH', 'CRITICAL');
-
+      await recordSignal(prisma, fastify.metrics, {
+        licenseId: installation.licenseId,
+        installationId: installation.id,
+        type: 'LEASE_INSTALLATION_MISMATCH',
+        severity: 'CRITICAL',
+        metadata: { installationCode: installationId, requestLeaseId: leaseId },
+      }, { renewalFailure: 'LEASE_INSTALLATION_MISMATCH', fraud: 'LEASE_INSTALLATION_MISMATCH' });
       return reply.status(400).send({
         code: 'LEASE_INSTALLATION_MISMATCH',
         message: 'Lease does not belong to the requested installation.',
@@ -125,23 +115,13 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     // Check if installation is active
     if (installation.status !== 'ACTIVE') {
-      // Log event
-      await prisma.licenseEvent.create({
-        data: {
-          licenseId: installation.licenseId,
-          installationId: installation.id,
-          type: 'DEACTIVATED_INSTALLATION_USAGE',
-          severity: 'CRITICAL',
-          metadata: {
-            installationCode: installationId,
-            status: installation.status,
-          },
-        },
-      });
-
-      fastify.metrics.renewalFailure('DEACTIVATED_INSTALLATION_USAGE');
-      fastify.metrics.recordFraud('DEACTIVATED_INSTALLATION_USAGE', 'CRITICAL');
-
+      await recordSignal(prisma, fastify.metrics, {
+        licenseId: installation.licenseId,
+        installationId: installation.id,
+        type: 'DEACTIVATED_INSTALLATION_USAGE',
+        severity: 'CRITICAL',
+        metadata: { installationCode: installationId, status: installation.status },
+      }, { renewalFailure: 'DEACTIVATED_INSTALLATION_USAGE', fraud: 'DEACTIVATED_INSTALLATION_USAGE' });
       return reply.status(400).send({
         code: 'DEACTIVATED_INSTALLATION_USAGE',
         message: `Installation is not active. Status: ${installation.status}`,
@@ -150,44 +130,21 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     // Check if license is active
     const license = installation.license;
-    if (license.status === 'SUSPENDED') {
-      fastify.metrics.renewalFailure('LICENSE_SUSPENDED');
-      return reply.status(400).send({
-        code: 'LICENSE_SUSPENDED',
-        message: 'License has been suspended.',
-      });
-    }
-
-    if (license.status === 'REVOKED') {
-      // Log event
-      await prisma.licenseEvent.create({
-        data: {
+    const now = new Date();
+    const unusable = licenseUnusableReason(license, now);
+    if (unusable) {
+      if (unusable.code === 'LICENSE_REVOKED') {
+        await recordSignal(prisma, fastify.metrics, {
           licenseId: license.id,
           installationId: installation.id,
           type: 'REVOKED_LICENSE_USAGE',
           severity: 'CRITICAL',
-          metadata: {
-            installationCode: installationId,
-          },
-        },
-      });
-
-      fastify.metrics.renewalFailure('LICENSE_REVOKED');
-      fastify.metrics.recordFraud('REVOKED_LICENSE_USAGE', 'CRITICAL');
-
-      return reply.status(400).send({
-        code: 'LICENSE_REVOKED',
-        message: 'License has been revoked.',
-      });
-    }
-
-    const now = new Date();
-    if (now < license.validFrom || now > license.validUntil || license.status === 'EXPIRED') {
-      fastify.metrics.renewalFailure('LICENSE_EXPIRED');
-      return reply.status(400).send({
-        code: 'LICENSE_EXPIRED',
-        message: 'License has expired or is not yet valid.',
-      });
+          metadata: { installationCode: installationId },
+        }, { renewalFailure: 'LICENSE_REVOKED', fraud: 'REVOKED_LICENSE_USAGE' });
+      } else {
+        fastify.metrics.renewalFailure(unusable.code);
+      }
+      return reply.status(400).send(unusable);
     }
 
     // Generate random 32-byte nonce (base64url)
@@ -295,23 +252,13 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     const challengePayload = `${challengeId}.${challenge.nonce}.${installationId}.${currentLeaseId}.${currentLeaseSequence}.${clientVersion}`;
     const isValidSignature = verifyInstallationSignature(challengePayload, signature, installation.publicKey);
     if (!isValidSignature) {
-      // Log event
-      await prisma.licenseEvent.create({
-        data: {
-          licenseId: installation.licenseId,
-          installationId: installation.id,
-          type: 'INVALID_INSTALLATION_SIGNATURE',
-          severity: 'CRITICAL',
-          metadata: {
-            installationCode: installationId,
-            challengeId,
-          },
-        },
-      });
-
-      fastify.metrics.renewalFailure('INVALID_INSTALLATION_SIGNATURE');
-      fastify.metrics.recordFraud('INVALID_INSTALLATION_SIGNATURE', 'CRITICAL');
-
+      await recordSignal(prisma, fastify.metrics, {
+        licenseId: installation.licenseId,
+        installationId: installation.id,
+        type: 'INVALID_INSTALLATION_SIGNATURE',
+        severity: 'CRITICAL',
+        metadata: { installationCode: installationId, challengeId },
+      }, { renewalFailure: 'INVALID_INSTALLATION_SIGNATURE', fraud: 'INVALID_INSTALLATION_SIGNATURE' });
       return reply.status(400).send({
         code: 'INVALID_INSTALLATION_SIGNATURE',
         message: 'Challenge signature verification failed.',
@@ -320,22 +267,13 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     // Verify installation status
     if (installation.status !== 'ACTIVE') {
-      await prisma.licenseEvent.create({
-        data: {
-          licenseId: installation.licenseId,
-          installationId: installation.id,
-          type: 'DEACTIVATED_INSTALLATION_USAGE',
-          severity: 'CRITICAL',
-          metadata: {
-            installationCode: installationId,
-            status: installation.status,
-          },
-        },
-      });
-
-      fastify.metrics.renewalFailure('DEACTIVATED_INSTALLATION_USAGE');
-      fastify.metrics.recordFraud('DEACTIVATED_INSTALLATION_USAGE', 'CRITICAL');
-
+      await recordSignal(prisma, fastify.metrics, {
+        licenseId: installation.licenseId,
+        installationId: installation.id,
+        type: 'DEACTIVATED_INSTALLATION_USAGE',
+        severity: 'CRITICAL',
+        metadata: { installationCode: installationId, status: installation.status },
+      }, { renewalFailure: 'DEACTIVATED_INSTALLATION_USAGE', fraud: 'DEACTIVATED_INSTALLATION_USAGE' });
       return reply.status(400).send({
         code: 'DEACTIVATED_INSTALLATION_USAGE',
         message: `Installation is not active. Status: ${installation.status}`,
@@ -345,43 +283,21 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     const license = installation.license;
 
     // Verify license status
-    if (license.status === 'SUSPENDED') {
-      fastify.metrics.renewalFailure('LICENSE_SUSPENDED');
-      return reply.status(400).send({
-        code: 'LICENSE_SUSPENDED',
-        message: 'License has been suspended.',
-      });
-    }
-
-    if (license.status === 'REVOKED') {
-      await prisma.licenseEvent.create({
-        data: {
+    const now = new Date();
+    const unusable = licenseUnusableReason(license, now);
+    if (unusable) {
+      if (unusable.code === 'LICENSE_REVOKED') {
+        await recordSignal(prisma, fastify.metrics, {
           licenseId: license.id,
           installationId: installation.id,
           type: 'REVOKED_LICENSE_USAGE',
           severity: 'CRITICAL',
-          metadata: {
-            installationCode: installationId,
-          },
-        },
-      });
-
-      fastify.metrics.renewalFailure('LICENSE_REVOKED');
-      fastify.metrics.recordFraud('REVOKED_LICENSE_USAGE', 'CRITICAL');
-
-      return reply.status(400).send({
-        code: 'LICENSE_REVOKED',
-        message: 'License has been revoked.',
-      });
-    }
-
-    const now = new Date();
-    if (now < license.validFrom || now > license.validUntil || license.status === 'EXPIRED') {
-      fastify.metrics.renewalFailure('LICENSE_EXPIRED');
-      return reply.status(400).send({
-        code: 'LICENSE_EXPIRED',
-        message: 'License has expired or is not yet valid.',
-      });
+          metadata: { installationCode: installationId },
+        }, { renewalFailure: 'LICENSE_REVOKED', fraud: 'REVOKED_LICENSE_USAGE' });
+      } else {
+        fastify.metrics.renewalFailure(unusable.code);
+      }
+      return reply.status(400).send(unusable);
     }
 
     // Check usage limits if usage is passed and we enforce limits
@@ -396,23 +312,13 @@ export async function leasesRoutes(fastify: FastifyInstance) {
         else if (lim.name === 'max_mobile_devices') usageVal = usage.mobileDevices || 0;
 
         if (usageVal > lim.value) {
-          // Log warning/event
-          await prisma.licenseEvent.create({
-            data: {
-              licenseId: license.id,
-              installationId: installation.id,
-              type: 'LICENSE_LIMIT_EXCEEDED',
-              severity: 'WARNING',
-              metadata: {
-                limitName: lim.name,
-                limitValue: lim.value,
-                usageValue: usageVal,
-              },
-            },
-          });
-
-          fastify.metrics.renewalFailure('LICENSE_LIMIT_EXCEEDED');
-
+          await recordSignal(prisma, fastify.metrics, {
+            licenseId: license.id,
+            installationId: installation.id,
+            type: 'LICENSE_LIMIT_EXCEEDED',
+            severity: 'WARNING',
+            metadata: { limitName: lim.name, limitValue: lim.value, usageValue: usageVal },
+          }, { renewalFailure: 'LICENSE_LIMIT_EXCEEDED' });
           return reply.status(400).send({
             code: 'LICENSE_LIMIT_EXCEEDED',
             message: `Resource limit exceeded: ${lim.name} has limit of ${lim.value} but usage is ${usageVal}.`,
@@ -435,22 +341,13 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     }
 
     if (dbLease.installationId !== installation.id) {
-      await prisma.licenseEvent.create({
-        data: {
-          licenseId: license.id,
-          installationId: installation.id,
-          type: 'LEASE_INSTALLATION_MISMATCH',
-          severity: 'CRITICAL',
-          metadata: {
-            currentLeaseId,
-            installationCode: installationId,
-          },
-        },
-      });
-
-      fastify.metrics.renewalFailure('LEASE_INSTALLATION_MISMATCH');
-      fastify.metrics.recordFraud('LEASE_INSTALLATION_MISMATCH', 'CRITICAL');
-
+      await recordSignal(prisma, fastify.metrics, {
+        licenseId: license.id,
+        installationId: installation.id,
+        type: 'LEASE_INSTALLATION_MISMATCH',
+        severity: 'CRITICAL',
+        metadata: { currentLeaseId, installationCode: installationId },
+      }, { renewalFailure: 'LEASE_INSTALLATION_MISMATCH', fraud: 'LEASE_INSTALLATION_MISMATCH' });
       return reply.status(400).send({
         code: 'LEASE_INSTALLATION_MISMATCH',
         message: 'Lease installation mismatch.',
@@ -459,22 +356,13 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     // Sequence checks: prevent rollbacks
     if (currentLeaseSequence < dbLease.sequence || currentLeaseSequence !== dbLease.sequence) {
-      await prisma.licenseEvent.create({
-        data: {
-          licenseId: license.id,
-          installationId: installation.id,
-          type: 'LEASE_SEQUENCE_ROLLBACK',
-          severity: 'CRITICAL',
-          metadata: {
-            currentLeaseSequence,
-            dbSequence: dbLease.sequence,
-          },
-        },
-      });
-
-      fastify.metrics.renewalFailure('LEASE_SEQUENCE_ROLLBACK');
-      fastify.metrics.recordFraud('LEASE_SEQUENCE_ROLLBACK', 'CRITICAL');
-
+      await recordSignal(prisma, fastify.metrics, {
+        licenseId: license.id,
+        installationId: installation.id,
+        type: 'LEASE_SEQUENCE_ROLLBACK',
+        severity: 'CRITICAL',
+        metadata: { currentLeaseSequence, dbSequence: dbLease.sequence },
+      }, { renewalFailure: 'LEASE_SEQUENCE_ROLLBACK', fraud: 'LEASE_SEQUENCE_ROLLBACK' });
       return reply.status(400).send({
         code: 'LEASE_SEQUENCE_ROLLBACK',
         message: 'Lease sequence mismatch or rollback detected.',
@@ -483,8 +371,6 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     const nextSequence = currentLeaseSequence + 1;
     const newLeaseId = `les_${crypto.randomBytes(16).toString('hex')}`;
-    const iat = Math.floor(now.getTime() / 1000);
-    const exp = iat + 24 * 60 * 60; // 24 hours
 
     // DB updates in transaction with row locking
     await prisma.$transaction(async (tx) => {
@@ -514,7 +400,7 @@ export async function leasesRoutes(fastify: FastifyInstance) {
           installationId: installation.id,
           sequence: nextSequence,
           issuedAt: now,
-          expiresAt: new Date(exp * 1000),
+          expiresAt: leaseExpiry(now),
         },
       });
 
@@ -536,43 +422,17 @@ export async function leasesRoutes(fastify: FastifyInstance) {
       });
     });
 
-    const entitlements: Record<string, boolean> = {};
-    for (const ent of license.entitlements) {
-      entitlements[ent.feature] = ent.enabled;
-    }
-
-    const limits: Record<string, number> = {};
-    for (const lim of license.limits) {
-      limits[lim.name] = lim.value;
-    }
-
-    const leasePayload = {
-      iss: env.LICENSE_ISSUER,
-      aud: env.LICENSE_AUDIENCE,
-      sub: license.id,
-      jti: newLeaseId,
-      customerId: license.customer.code,
-      productCode: license.product.code,
-      edition: license.edition,
+    const issued = await issueLease(license, {
+      leaseId: newLeaseId,
       installationId,
-      installationKeyThumbprint: installation.publicKeyThumbprint,
-      entitlements,
-      limits,
+      thumbprint: installation.publicKeyThumbprint,
       sequence: nextSequence,
-      iat,
-      exp,
-    };
-
-    const nextLeaseToken = await signLease(leasePayload);
+      now,
+    });
 
     fastify.metrics.renewalSuccess(license.product.code, license.edition);
 
-    return {
-      installationId,
-      lease: nextLeaseToken,
-      leaseExpiresAt: new Date(exp * 1000).toISOString(),
-      nextRefreshAt: new Date(now.getTime() + 30 * 60 * 1000).toISOString(),
-    };
+    return { installationId, ...issued };
   });
 
   // POST /v1/heartbeats

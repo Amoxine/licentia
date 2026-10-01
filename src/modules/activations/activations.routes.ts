@@ -4,11 +4,10 @@ import { z } from 'zod';
 import * as crypto from 'crypto';
 import { env } from '../../config/env';
 import { prisma } from '../../shared/infrastructure/database/prisma';
-import {
-  hashLicenseKey,
-  verifyInstallationSignature,
-  signLease
-} from '../../shared/infrastructure/crypto/ed25519.service';
+import { hashLicenseKey, verifyInstallationSignature } from '../../shared/infrastructure/crypto/ed25519.service';
+import { licenseUnusableReason } from '../licenses/license-guard';
+import { issueLease, leaseExpiry } from '../leases/lease-issuer';
+import { recordSignal } from '../../shared/signals';
 
 const challengeSchema = z.object({
   installationId: z.string().min(1).max(128),
@@ -208,35 +207,15 @@ export async function activationsRoutes(fastify: FastifyInstance) {
     }
 
     // Verify status
-    if (license.status === 'SUSPENDED') {
-      fastify.metrics.activationFailure('LICENSE_SUSPENDED');
-      return reply.status(400).send({
-        code: 'LICENSE_SUSPENDED',
-        message: 'License has been suspended.',
-      });
-    }
-
-    if (license.status === 'REVOKED') {
-      fastify.metrics.activationFailure('LICENSE_REVOKED');
-      return reply.status(400).send({
-        code: 'LICENSE_REVOKED',
-        message: 'License has been revoked.',
-      });
-    }
-
     const now = new Date();
-    if (now < license.validFrom || now > license.validUntil || license.status === 'EXPIRED') {
-      fastify.metrics.activationFailure('LICENSE_EXPIRED');
-      return reply.status(400).send({
-        code: 'LICENSE_EXPIRED',
-        message: 'License has expired or is not yet valid.',
-      });
+    const unusable = licenseUnusableReason(license, now);
+    if (unusable) {
+      fastify.metrics.activationFailure(unusable.code);
+      return reply.status(400).send(unusable);
     }
 
     // Setup signed lease metadata
     const leaseId = `les_${crypto.randomBytes(16).toString('hex')}`;
-    const iat = Math.floor(now.getTime() / 1000);
-    const exp = iat + 24 * 60 * 60; // 24 hours
 
     try {
       await prisma.$transaction(async (tx) => {
@@ -316,7 +295,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
             installationId: inst.id,
             sequence: 0,
             issuedAt: now,
-            expiresAt: new Date(exp * 1000),
+            expiresAt: leaseExpiry(now),
           },
         });
 
@@ -346,42 +325,26 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         });
       }
       if (err.message === 'DEACTIVATED_INSTALLATION_USAGE') {
-        await prisma.licenseEvent.create({
-          data: {
-            licenseId: license.id,
-            installationId: err.installation.id,
-            type: 'DEACTIVATED_INSTALLATION_USAGE',
-            severity: 'CRITICAL',
-            metadata: {
-              installationCode: installationId,
-              status: err.installation.status,
-              via: 'activation',
-            },
-          },
-        });
-        fastify.metrics.activationFailure('DEACTIVATED_INSTALLATION_USAGE');
-        fastify.metrics.recordFraud('DEACTIVATED_INSTALLATION_USAGE', 'CRITICAL');
+        await recordSignal(prisma, fastify.metrics, {
+          licenseId: license.id,
+          installationId: err.installation.id,
+          type: 'DEACTIVATED_INSTALLATION_USAGE',
+          severity: 'CRITICAL',
+          metadata: { installationCode: installationId, status: err.installation.status, via: 'activation' },
+        }, { activationFailure: 'DEACTIVATED_INSTALLATION_USAGE', fraud: 'DEACTIVATED_INSTALLATION_USAGE' });
         return reply.status(400).send({
           code: 'DEACTIVATED_INSTALLATION_USAGE',
           message: 'Installation is not active. Contact the vendor.',
         });
       }
       if (err.message === 'LICENSE_INSTALLATION_KEY_MISMATCH') {
-        await prisma.licenseEvent.create({
-          data: {
-            licenseId: license.id,
-            installationId: err.installation.id,
-            type: 'INSTALLATION_KEY_MISMATCH',
-            severity: 'CRITICAL',
-            metadata: {
-              installationCode: installationId,
-              presentedKeyThumbprint: publicKeyThumbprint,
-              via: 'activation',
-            },
-          },
-        });
-        fastify.metrics.activationFailure('LICENSE_INSTALLATION_KEY_MISMATCH');
-        fastify.metrics.recordFraud('LICENSE_INSTALLATION_KEY_MISMATCH', 'CRITICAL');
+        await recordSignal(prisma, fastify.metrics, {
+          licenseId: license.id,
+          installationId: err.installation.id,
+          type: 'INSTALLATION_KEY_MISMATCH',
+          severity: 'CRITICAL',
+          metadata: { installationCode: installationId, presentedKeyThumbprint: publicKeyThumbprint, via: 'activation' },
+        }, { activationFailure: 'LICENSE_INSTALLATION_KEY_MISMATCH', fraud: 'LICENSE_INSTALLATION_KEY_MISMATCH' });
         return reply.status(400).send({
           code: 'LICENSE_INSTALLATION_KEY_MISMATCH',
           message: 'Installation key does not match the registered key.',
@@ -397,46 +360,11 @@ export async function activationsRoutes(fastify: FastifyInstance) {
       throw err;
     }
 
-    const entitlements: Record<string, boolean> = {};
-    for (const ent of license.entitlements) {
-      entitlements[ent.feature] = ent.enabled;
-    }
-
-    const limits: Record<string, number> = {};
-    for (const lim of license.limits) {
-      limits[lim.name] = lim.value;
-    }
-
-    const leasePayload = {
-      iss: env.LICENSE_ISSUER,
-      aud: env.LICENSE_AUDIENCE,
-      sub: license.id,
-      jti: leaseId,
-      customerId: license.customer.code,
-      productCode: license.product.code,
-      edition: license.edition,
-      installationId,
-      installationKeyThumbprint: publicKeyThumbprint,
-      entitlements,
-      limits,
-      sequence: 0,
-      iat,
-      exp,
-    };
-
-    const lease = await signLease(leasePayload);
-
-    const leaseExpiresAt = new Date(exp * 1000).toISOString();
-    const nextRefreshAt = new Date(now.getTime() + 30 * 60 * 1000).toISOString(); // 30 minutes
+    const issued = await issueLease(license, { leaseId, installationId, thumbprint: publicKeyThumbprint, sequence: 0, now });
 
     // Record activation success metric!
     fastify.metrics.activationSuccess(license.product.code, license.edition);
 
-    return {
-      installationId,
-      lease,
-      leaseExpiresAt,
-      nextRefreshAt,
-    };
+    return { installationId, ...issued };
   });
 }
