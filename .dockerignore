@@ -1,0 +1,14 @@
+.git
+.omc
+.claude
+graphify-out
+node_modules
+dist
+.env
+.env.*
+secrets
+**/*.pem
+backups
+tests
+tasks
+docker-compose*.yml

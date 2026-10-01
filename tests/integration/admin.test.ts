@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { stubHydra, unstubHydra } from '../support/hydra-stub';
+import { stubHydra, unstubHydra, lastIntrospectInit } from '../support/hydra-stub';
 import { app } from '../../src/app';
 import { prisma } from '../../src/shared/infrastructure/database/prisma';
 
@@ -51,6 +51,46 @@ describe('Vendor Administration Integration Tests', () => {
       });
 
       expect(response.statusCode).toBe(401);
+    });
+
+    it.each(['mock-admin-token', 'admin-token'])('should reject the former hardcoded token %s', async (token) => {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/customers',
+        headers: { authorization: `Bearer ${token}` },
+      });
+
+      expect(response.statusCode).toBe(401);
+      expect(JSON.parse(response.body).code).toBe('UNAUTHORIZED');
+    });
+
+    it('should introspect with a bounded, non-redirecting form POST', async () => {
+      await app.inject({
+        method: 'GET',
+        url: '/v1/admin/customers',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+
+      const init = lastIntrospectInit();
+      expect(init?.method).toBe('POST');
+      expect(new Headers(init?.headers).get('content-type')).toBe('application/x-www-form-urlencoded');
+      expect(new URLSearchParams(String(init?.body)).get('token')).toBe(adminToken);
+      expect(init?.redirect).toBe('error');
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it.each([
+      ['a refresh token Hydra reports as active', 'test-refresh-token'],
+      ['a truthy but non-boolean active flag', 'test-truthy-active'],
+    ])('should reject %s', async (_label, token) => {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/customers',
+        headers: { authorization: `Bearer ${token}` },
+      });
+
+      expect(response.statusCode).toBe(401);
+      expect(JSON.parse(response.body).code).toBe('UNAUTHORIZED');
     });
   });
 

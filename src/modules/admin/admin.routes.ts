@@ -10,6 +10,14 @@ import {
 
 // Admin authentication hook
 async function authenticateAdmin(request: FastifyRequest, reply: FastifyReply) {
+  // Fail closed: without an identity provider no token is ever accepted.
+  if (!env.HYDRA_ADMIN_URL) {
+    return reply.status(503).send({
+      code: 'ADMIN_AUTH_NOT_CONFIGURED',
+      message: 'Admin authentication is not configured.',
+    });
+  }
+
   const authHeader = request.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return reply.status(401).send({
@@ -20,54 +28,58 @@ async function authenticateAdmin(request: FastifyRequest, reply: FastifyReply) {
 
   const token = authHeader.substring(7);
 
-  if (token === 'mock-admin-token') {
-    return;
-  }
+  try {
+    const response = await fetch(`${env.HYDRA_ADMIN_URL}/oauth2/introspect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ token }),
+      signal: AbortSignal.timeout(3000),
+      // Never re-POST the bearer token to a redirect target.
+      redirect: 'error',
+    });
 
-  if (env.HYDRA_ADMIN_URL) {
-    try {
-      const response = await fetch(`${env.HYDRA_ADMIN_URL}/oauth2/introspect`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({ token }),
-      });
-
-      if (!response.ok) {
-        throw new Error('Hydra introspection request failed.');
-      }
-
-      const body = await response.json() as { active: boolean; scope?: string; ext?: { role?: string } };
-      if (!body.active) {
-        return reply.status(401).send({
-          code: 'UNAUTHORIZED',
-          message: 'Token is inactive or expired.',
-        });
-      }
-
-      const roles = body.ext?.role ? [body.ext.role] : (body.scope || '').split(' ');
-      const allowedRoles = ['LICENSE_SUPER_ADMIN', 'LICENSE_ADMIN', 'LICENSE_SUPPORT', 'LICENSE_AUDITOR'];
-      const hasRole = roles.some(role => allowedRoles.includes(role));
-      if (!hasRole) {
-        return reply.status(403).send({
-          code: 'FORBIDDEN',
-          message: 'Insufficient permissions.',
-        });
-      }
-    } catch (err) {
-      return reply.status(500).send({
-        code: 'INTERNAL_SERVER_ERROR',
-        message: 'Failed to introspect token against identity provider.',
-      });
+    if (!response.ok) {
+      throw new Error('Hydra introspection request failed.');
     }
-  } else {
-    if (token !== 'admin-token') {
+
+    const body = await response.json() as { active?: unknown; token_use?: string; scope?: string; aud?: string | string[]; ext?: { role?: string } };
+    // Hydra also introspects refresh tokens as active:true, so token_use must be checked.
+    if (body.active !== true || body.token_use !== 'access_token') {
       return reply.status(401).send({
         code: 'UNAUTHORIZED',
-        message: 'Invalid administrative token.',
+        message: 'Token is inactive, expired or not an access token.',
       });
     }
+
+    if (env.HYDRA_AUDIENCE && !([] as string[]).concat(body.aud ?? []).includes(env.HYDRA_AUDIENCE)) {
+      return reply.status(401).send({
+        code: 'UNAUTHORIZED',
+        message: 'Token audience mismatch.',
+      });
+    }
+
+    const roles = body.ext?.role ? [body.ext.role] : (body.scope || '').split(' ');
+    const allowedRoles = ['LICENSE_SUPER_ADMIN', 'LICENSE_ADMIN', 'LICENSE_SUPPORT', 'LICENSE_AUDITOR'];
+    const hasRole = roles.some(role => allowedRoles.includes(role));
+    if (!hasRole) {
+      return reply.status(403).send({
+        code: 'FORBIDDEN',
+        message: 'Insufficient permissions.',
+      });
+    }
+  } catch (err) {
+    // Never log the error itself: its message can echo HYDRA_ADMIN_URL, including embedded credentials.
+    const cause = err instanceof Error ? (err.cause as { code?: unknown } | undefined) : undefined;
+    request.log.warn(
+      { errName: err instanceof Error ? err.name : typeof err, errCode: cause?.code },
+      'Hydra introspection failed',
+    );
+    return reply.status(500).send({
+      code: 'INTERNAL_SERVER_ERROR',
+      message: 'Failed to introspect token against identity provider.',
+    });
   }
 }
 

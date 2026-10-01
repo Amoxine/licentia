@@ -16,6 +16,10 @@ process.env.LICENSE_CHALLENGE_TTL_SECONDS = '300';
 process.env.LICENSE_DEFAULT_GRACE_HOURS = '72';
 process.env.LICENTIA_VERSION = '1.0.0';
 process.env.LOG_LEVEL = 'info';
+// Unset optional vars are pinned to '' (not deleted) for the same reason: a dev .env must not
+// switch on the audience check or leak a Hydra URL into suites asserting default behaviour.
+process.env.HYDRA_AUDIENCE = '';
+process.env.HYDRA_PUBLIC_URL = '';
 
 // tests/global-setup.ts generates the signing keys once and exports their paths.
 if (!process.env.LICENSE_SIGNING_PRIVATE_KEY_PATH || !process.env.LICENSE_SIGNING_PUBLIC_KEY_PATH) {

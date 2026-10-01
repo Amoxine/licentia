@@ -37,6 +37,46 @@ const envSchema = z.object({
   HYDRA_PUBLIC_URL: quotedString.optional(),
   HYDRA_AUDIENCE: quotedString.optional(),
   LOG_LEVEL: quotedString.default('info')
+}).superRefine((val, ctx) => {
+  if (val.NODE_ENV !== 'production') return;
+
+  const fail = (key: string, message: string) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `${key} ${message} when NODE_ENV=production` });
+  const urlOf = (s: string | undefined) => (s && URL.canParse(s) ? new URL(s) : undefined);
+
+  for (const key of ['REDIS_URL', 'HYDRA_AUDIENCE'] as const) {
+    if (!val[key]?.trim()) fail(key, 'is required');
+  }
+
+  const hydra = urlOf(val.HYDRA_ADMIN_URL);
+  if (!hydra || !['http:', 'https:'].includes(hydra.protocol)) {
+    fail('HYDRA_ADMIN_URL', 'must be set to an http(s) URL');
+  } else if (hydra.username || hydra.password) {
+    fail('HYDRA_ADMIN_URL', 'must not embed credentials');
+  } else if (/[?#]/.test(val.HYDRA_ADMIN_URL ?? '')) {
+    // `${HYDRA_ADMIN_URL}/oauth2/introspect` would be built wrongly.
+    fail('HYDRA_ADMIN_URL', 'must not contain a query or fragment');
+  }
+
+  const issuer = urlOf(val.LICENSE_ISSUER);
+  let host = issuer?.hostname ?? '';
+  while (host.endsWith('.')) host = host.slice(0, -1);
+  const placeholderTlds = ['example', 'test', 'invalid', 'localhost'];
+  if (issuer?.username || issuer?.password) {
+    fail('LICENSE_ISSUER', 'must not embed credentials');
+  } else if (
+    issuer?.protocol !== 'https:' ||
+    !host.includes('.') ||
+    placeholderTlds.some((tld) => host.endsWith(`.${tld}`))
+  ) {
+    fail('LICENSE_ISSUER', 'must be the public https URL of this service (not a placeholder host such as *.example)');
+  }
+
+  // The runtime uses these values untrimmed, so surrounding whitespace is rejected rather than ignored.
+  for (const key of ['HYDRA_ADMIN_URL', 'HYDRA_AUDIENCE', 'REDIS_URL', 'LICENSE_ISSUER'] as const) {
+    const v = val[key];
+    if (v?.trim() && v !== v.trim()) fail(key, 'must not have leading or trailing whitespace');
+  }
 });
 
 const parsed = envSchema.safeParse(process.env);

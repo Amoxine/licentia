@@ -1,4 +1,5 @@
 import { FastifyInstance } from 'fastify';
+import { Installation } from '@prisma/client';
 import { z } from 'zod';
 import * as crypto from 'crypto';
 import { env } from '../../config/env';
@@ -10,18 +11,18 @@ import {
 } from '../../shared/infrastructure/crypto/ed25519.service';
 
 const challengeSchema = z.object({
-  installationId: z.string().min(1),
-  productCode: z.string().min(1),
+  installationId: z.string().min(1).max(128),
+  productCode: z.string().min(1).max(128),
 });
 
 const activateSchema = z.object({
-  licenseKey: z.string().min(1),
-  installationId: z.string().min(1),
-  publicKey: z.string().min(1),
-  publicKeyThumbprint: z.string().min(1),
-  challengeId: z.string().min(1),
-  signature: z.string().min(1),
-  clientVersion: z.string().min(1),
+  licenseKey: z.string().min(1).max(256),
+  installationId: z.string().min(1).max(128),
+  publicKey: z.string().min(1).max(2048),
+  publicKeyThumbprint: z.string().min(1).max(128),
+  challengeId: z.string().min(1).max(256),
+  signature: z.string().min(1).max(1024),
+  clientVersion: z.string().min(1).max(64),
 });
 
 export async function activationsRoutes(fastify: FastifyInstance) {
@@ -137,22 +138,15 @@ export async function activationsRoutes(fastify: FastifyInstance) {
       });
     }
 
-    // Verify signature
-    const challengePayload = `${challengeId}.${challenge.nonce}.${installationId}.${challenge.productCode}`;
-    const isValidSignature = verifyInstallationSignature(challengePayload, signature, publicKey);
-    if (!isValidSignature) {
-      fastify.metrics.activationFailure('LICENSE_ACTIVATION_SIGNATURE_INVALID');
-      fastify.metrics.recordFraud('LICENSE_ACTIVATION_SIGNATURE_INVALID', 'CRITICAL');
-      return reply.status(400).send({
-        code: 'LICENSE_ACTIVATION_SIGNATURE_INVALID',
-        message: 'Challenge signature verification failed.',
-      });
-    }
-
-    // Verify client public key thumbprint
+    // Only an Ed25519 SPKI public key is accepted (never a private key PEM); the canonical re-export is what gets stored
+    let canonicalPublicKey: string;
     let calculatedThumbprint: string;
     try {
       const pubKeyObj = crypto.createPublicKey(publicKey);
+      if (!publicKey.trim().startsWith('-----BEGIN PUBLIC KEY-----') || pubKeyObj.asymmetricKeyType !== 'ed25519') {
+        throw new Error('Not an Ed25519 SPKI public key');
+      }
+      canonicalPublicKey = pubKeyObj.export({ type: 'spki', format: 'pem' }) as string;
       const pubKeyDer = pubKeyObj.export({ format: 'der', type: 'spki' });
       const hash = crypto.createHash('sha256').update(pubKeyDer).digest('hex');
       calculatedThumbprint = `sha256:${hash}`;
@@ -169,6 +163,18 @@ export async function activationsRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({
         code: 'BAD_REQUEST',
         message: 'Public key thumbprint mismatch.',
+      });
+    }
+
+    // Verify signature
+    const challengePayload = `${challengeId}.${challenge.nonce}.${installationId}.${challenge.productCode}`;
+    const isValidSignature = verifyInstallationSignature(challengePayload, signature, canonicalPublicKey);
+    if (!isValidSignature) {
+      fastify.metrics.activationFailure('LICENSE_ACTIVATION_SIGNATURE_INVALID');
+      fastify.metrics.recordFraud('LICENSE_ACTIVATION_SIGNATURE_INVALID', 'CRITICAL');
+      return reply.status(400).send({
+        code: 'LICENSE_ACTIVATION_SIGNATURE_INVALID',
+        message: 'Challenge signature verification failed.',
       });
     }
 
@@ -242,21 +248,34 @@ export async function activationsRoutes(fastify: FastifyInstance) {
           where: { installationCode: installationId },
         });
 
-        if (existingInstallation && existingInstallation.licenseId !== license.id) {
-          throw new Error('LICENSE_INSTALLATION_MISMATCH');
-        }
+        // A block/deactivation must not be undoable by the customer, and a registered key is immutable. The key is
+        // checked first so a caller without it cannot trigger "blocked installation in use" events. Runs on the row
+        // read above and again on the row the upsert returns: an admin block or a concurrent first activation under
+        // another license can land in between. The error carries the row so the event is written after the rollback.
+        const assertSameActiveInstallation = (row: Installation) => {
+          if (row.licenseId !== license.id) {
+            throw new Error('LICENSE_INSTALLATION_MISMATCH');
+          }
+          if (row.publicKeyThumbprint !== publicKeyThumbprint) {
+            throw Object.assign(new Error('LICENSE_INSTALLATION_KEY_MISMATCH'), { installation: row });
+          }
+          if (row.status !== 'ACTIVE') {
+            throw Object.assign(new Error('DEACTIVATED_INSTALLATION_USAGE'), { installation: row });
+          }
+        };
 
-        const isReactivatingSelf = existingInstallation && existingInstallation.status === 'ACTIVE';
-
-        if (!isReactivatingSelf) {
-          const activeInstallationsCount = await tx.installation.count({
+        if (existingInstallation) {
+          assertSameActiveInstallation(existingInstallation);
+        } else {
+          // Only DEACTIVATED frees a slot: blocking an installation must not let its machine re-activate under a new id
+          const occupiedSlotsCount = await tx.installation.count({
             where: {
               licenseId: license.id,
-              status: 'ACTIVE',
+              status: { not: 'DEACTIVATED' },
             },
           });
 
-          if (activeInstallationsCount >= license.activationLimit) {
+          if (occupiedSlotsCount >= license.activationLimit) {
             throw new Error('LICENSE_ACTIVATION_LIMIT_REACHED');
           }
         }
@@ -265,19 +284,14 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         const inst = await tx.installation.upsert({
           where: { installationCode: installationId },
           update: {
-            licenseId: license.id,
-            publicKey,
-            publicKeyThumbprint,
-            status: 'ACTIVE',
             lastSeenAt: now,
             lastIpHash: ipHash,
             lastVersion: clientVersion,
-            deactivatedAt: null,
           },
           create: {
             installationCode: installationId,
             licenseId: license.id,
-            publicKey,
+            publicKey: canonicalPublicKey,
             publicKeyThumbprint,
             status: 'ACTIVE',
             activatedAt: now,
@@ -286,6 +300,8 @@ export async function activationsRoutes(fastify: FastifyInstance) {
             lastVersion: clientVersion,
           },
         });
+
+        assertSameActiveInstallation(inst);
 
         // Clean up older leases for this installation to prevent unique constraint conflicts on reactivation
         await tx.licenseLease.deleteMany({
@@ -327,6 +343,48 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         return reply.status(400).send({
           code: 'LICENSE_INSTALLATION_MISMATCH',
           message: 'Installation is associated with a different license.',
+        });
+      }
+      if (err.message === 'DEACTIVATED_INSTALLATION_USAGE') {
+        await prisma.licenseEvent.create({
+          data: {
+            licenseId: license.id,
+            installationId: err.installation.id,
+            type: 'DEACTIVATED_INSTALLATION_USAGE',
+            severity: 'CRITICAL',
+            metadata: {
+              installationCode: installationId,
+              status: err.installation.status,
+              via: 'activation',
+            },
+          },
+        });
+        fastify.metrics.activationFailure('DEACTIVATED_INSTALLATION_USAGE');
+        fastify.metrics.recordFraud('DEACTIVATED_INSTALLATION_USAGE', 'CRITICAL');
+        return reply.status(400).send({
+          code: 'DEACTIVATED_INSTALLATION_USAGE',
+          message: 'Installation is not active. Contact the vendor.',
+        });
+      }
+      if (err.message === 'LICENSE_INSTALLATION_KEY_MISMATCH') {
+        await prisma.licenseEvent.create({
+          data: {
+            licenseId: license.id,
+            installationId: err.installation.id,
+            type: 'INSTALLATION_KEY_MISMATCH',
+            severity: 'CRITICAL',
+            metadata: {
+              installationCode: installationId,
+              presentedKeyThumbprint: publicKeyThumbprint,
+              via: 'activation',
+            },
+          },
+        });
+        fastify.metrics.activationFailure('LICENSE_INSTALLATION_KEY_MISMATCH');
+        fastify.metrics.recordFraud('LICENSE_INSTALLATION_KEY_MISMATCH', 'CRITICAL');
+        return reply.status(400).send({
+          code: 'LICENSE_INSTALLATION_KEY_MISMATCH',
+          message: 'Installation key does not match the registered key.',
         });
       }
       if (err.message === 'LICENSE_ACTIVATION_LIMIT_REACHED') {
