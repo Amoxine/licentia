@@ -1,16 +1,18 @@
-import '../unit/setup-env';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { stubHydra, unstubHydra } from '../support/hydra-stub';
 import { app } from '../../src/app';
 import { prisma } from '../../src/shared/infrastructure/database/prisma';
 
 describe('Vendor Administration Integration Tests', () => {
-  const adminToken = 'mock-admin-token';
+  const adminToken = 'test-super-admin';
 
   beforeAll(async () => {
+    stubHydra();
     await app.ready();
   });
 
   afterAll(async () => {
+    unstubHydra();
     await prisma.$disconnect();
     await app.close();
   });

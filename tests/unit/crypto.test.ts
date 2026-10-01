@@ -1,4 +1,3 @@
-import './setup-env';
 import { describe, it, expect, beforeAll } from 'vitest';
 import * as crypto from 'crypto';
 import * as jose from 'jose';

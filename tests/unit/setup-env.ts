@@ -1,35 +1,23 @@
-import * as fs from 'fs';
-import * as path from 'path';
+import { assertTestDatabaseUrl } from '../support/test-env';
 
-// Load .env file programmatically if it exists
-try {
-  const envPath = path.resolve(__dirname, '../../.env');
-  if (fs.existsSync(envPath)) {
-    const envContent = fs.readFileSync(envPath, 'utf8');
-    for (const line of envContent.split('\n')) {
-      const trimmed = line.trim();
-      if (trimmed && !trimmed.startsWith('#')) {
-        const [key, ...valueParts] = trimmed.split('=');
-        const value = valueParts.join('=');
-        if (key && value) {
-          let parsedValue = value.trim();
-          if (
-            (parsedValue.startsWith('"') && parsedValue.endsWith('"')) ||
-            (parsedValue.startsWith("'") && parsedValue.endsWith("'"))
-          ) {
-            parsedValue = parsedValue.substring(1, parsedValue.length - 1);
-          }
-          process.env[key.trim()] = process.env[key.trim()] || parsedValue;
-        }
-      }
-    }
-  }
-} catch (err) {
-  // Ignore
+// Never read .env or an ambient DATABASE_URL: tests wipe every table.
+process.env.DATABASE_URL = assertTestDatabaseUrl(process.env.TEST_DATABASE_URL);
+process.env.REDIS_URL = process.env.TEST_REDIS_URL ?? 'redis://127.0.0.1:6391';
+process.env.NODE_ENV = 'test';
+process.env.RATE_LIMIT_DISABLED = 'true';
+process.env.HYDRA_ADMIN_URL = 'http://hydra.test';
+
+// Prisma auto-loads .env without overriding, so pin the values src/config/env.ts defaults to.
+process.env.LICENSE_ISSUER = 'https://licentia.example';
+process.env.LICENSE_AUDIENCE = 'qbus-server';
+process.env.LICENSE_PRODUCT_CODE = 'qbus-platform';
+process.env.LICENSE_LEASE_HOURS = '24';
+process.env.LICENSE_CHALLENGE_TTL_SECONDS = '300';
+process.env.LICENSE_DEFAULT_GRACE_HOURS = '72';
+process.env.LICENTIA_VERSION = '1.0.0';
+process.env.LOG_LEVEL = 'info';
+
+// tests/global-setup.ts generates the signing keys once and exports their paths.
+if (!process.env.LICENSE_SIGNING_PRIVATE_KEY_PATH || !process.env.LICENSE_SIGNING_PUBLIC_KEY_PATH) {
+  throw new Error('LICENSE_SIGNING_*_KEY_PATH not set: tests/global-setup.ts did not run (use the repo vitest.config.ts).');
 }
-
-// Fallback defaults
-process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgresql://licentia:postgres@localhost:5433/licentia';
-process.env.REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
-process.env.LICENSE_SIGNING_PRIVATE_KEY_PATH = process.env.LICENSE_SIGNING_PRIVATE_KEY_PATH || './secrets/license-private-key.pem';
-process.env.LICENSE_SIGNING_PUBLIC_KEY_PATH = process.env.LICENSE_SIGNING_PUBLIC_KEY_PATH || './secrets/license-public-key.pem';
