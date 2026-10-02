@@ -165,6 +165,7 @@ model LicenseEvent {
   type            String
   severity        EventSeverity
   metadata        Json?
+  actor           String?
 
   license         License?      @relation(fields: [licenseId], references: [id])
   installation    Installation? @relation(fields: [installationId], references: [id])

@@ -1548,8 +1548,20 @@ license.license.suspend
 license.license.revoke
 license.installation.read
 license.installation.manage
+license.installation.unblock
 license.event.read
 ```
+
+Role → permissions:
+
+| Role | Permissions |
+|---|---|
+| `LICENSE_SUPER_ADMIN` | all |
+| `LICENSE_ADMIN` | all except `license.license.revoke` |
+| `LICENSE_SUPPORT` | all `*.read` + `license.installation.manage` |
+| `LICENSE_AUDITOR` | all `*.read` |
+
+Unblocking an installation (reactivate from BLOCKED/SUSPICIOUS, deactivate from BLOCKED/SUSPICIOUS) additionally requires `license.installation.unblock` (`LICENSE_SUPER_ADMIN`, `LICENSE_ADMIN`).
 
 All administration actions must be audited.
 
@@ -1581,6 +1593,7 @@ LICENSE_DEFAULT_GRACE_HOURS=72
 LICENSE_MAX_ACTIVATION_ATTEMPTS_PER_HOUR=10
 LICENSE_MAX_RENEWAL_ATTEMPTS_PER_MINUTE=10
 
+# Hydra ADMIN API root (admin port, no path); the service calls ${HYDRA_ADMIN_URL}/admin/oauth2/introspect
 HYDRA_ADMIN_URL=http://hydra:4445
 HYDRA_PUBLIC_URL=https://auth.qbus.example
 HYDRA_AUDIENCE=qbus-license-admin

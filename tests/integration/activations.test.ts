@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import * as crypto from 'crypto';
+import { stubHydra, unstubHydra } from '../support/hydra-stub';
 import { app } from '../../src/app';
 import { prisma } from '../../src/shared/infrastructure/database/prisma';
 import {
@@ -34,10 +35,13 @@ describe('Activations Integration Tests', () => {
     const hash = crypto.createHash('sha256').update(pubKeyDer).digest('hex');
     publicKeyThumbprint = `sha256:${hash}`;
 
+    // Some races below go through the admin API
+    stubHydra();
     await app.ready();
   });
 
   afterAll(async () => {
+    unstubHydra();
     await prisma.$disconnect();
     await app.close();
   });
@@ -649,7 +653,8 @@ describe('Activations Integration Tests', () => {
         throw new Error('activation never queued behind the held lock');
       };
 
-      const activate = async (
+      // Fetches and signs a challenge; the returned function sends the activation itself.
+      const prepareActivation = async (
         licenseKey: string,
         id = installationId,
         keys = { publicKey: clientPublicKeyPem, privateKey: clientPrivateKeyPem, thumbprint: publicKeyThumbprint }
@@ -664,7 +669,7 @@ describe('Activations Integration Tests', () => {
         const verificationData = `${challengeId}.${nonce}.${id}.${productCode}`;
         const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), keys.privateKey).toString('base64url');
 
-        return app.inject({
+        return () => app.inject({
           method: 'POST',
           url: '/v1/activations',
           payload: {
@@ -678,6 +683,8 @@ describe('Activations Integration Tests', () => {
           }
         });
       };
+
+      const activate = async (...args: Parameters<typeof prepareActivation>) => (await prepareActivation(...args))();
 
       const seedInstallation = async (licenseId: string, status: 'ACTIVE' | 'DEACTIVATED' | 'SUSPICIOUS' | 'BLOCKED') => {
         const installation = await prisma.installation.create({
@@ -935,6 +942,58 @@ describe('Activations Integration Tests', () => {
           const leases = await prisma.licenseLease.findMany({ where: { installationId: installation!.id } });
           expect(leases).toHaveLength(1);
           expect(leases.every(l => l.licenseId === winnerLicenseId)).toBe(true);
+        }
+      });
+
+      // An admin change committed while the activation waits for the license lock must beat the activation's
+      // earlier, unlocked read of the license.
+      it.each([
+        ['revoked', { status: 'REVOKED' }, 'LICENSE_REVOKED'],
+        ['suspended', { status: 'SUSPENDED' }, 'LICENSE_SUSPENDED'],
+        ['expired by date', { validUntil: new Date(Date.now() - 60 * 1000) }, 'LICENSE_EXPIRED'],
+        ['lowered to its installation count', { activationLimit: 1 }, 'LICENSE_ACTIVATION_LIMIT_REACHED'],
+      ] as const)('should reject an activation whose license is %s while it waits for the lock', async (_label, change, code) => {
+        const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+        await seedInstallation(license.id, 'ACTIVE'); // holds 1 of the 2 slots
+
+        const { pending } = await prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM "licenses" WHERE id = ${license.id} FOR UPDATE`;
+          const pending = activate(licenseKey, 'inst_test_queued');
+          await waitForLockWait();
+          await tx.license.update({ where: { id: license.id }, data: change });
+          return { pending };
+        });
+        const response = await pending;
+
+        expect(response.statusCode).toBe(400);
+        expect(JSON.parse(response.body).code).toBe(code);
+        expect(await prisma.installation.count({ where: { installationCode: 'inst_test_queued' } })).toBe(0);
+        expect(await prisma.licenseLease.count({ where: { leaseId: { not: 'les_seeded' } } })).toBe(0);
+        expect(await prisma.licenseEvent.count({ where: { type: 'LICENSE_ACTIVATED' } })).toBe(0);
+      });
+
+      it('should never hold more installations than a limit lowered concurrently by an admin', async () => {
+        for (let i = 0; i < 10; i++) {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 3);
+          for (const n of [1, 2]) {
+            await prisma.installation.create({
+              data: { installationCode: `inst_held_${i}_${n}`, licenseId: license.id, publicKey: 'pk', publicKeyThumbprint: 'tp' },
+            });
+          }
+          const sendActivation = await prepareActivation(licenseKey, `inst_race_limit_${i}`);
+          const lowerLimit = () => app.inject({
+            method: 'PATCH',
+            url: `/v1/admin/licenses/${license.id}`,
+            headers: { authorization: 'Bearer test-admin' },
+            payload: { activationLimit: 2 },
+          });
+
+          const responses = await Promise.all([lowerLimit(), sendActivation(), lowerLimit()]);
+
+          expect(responses.every((r) => r.statusCode < 500)).toBe(true);
+          const { activationLimit } = await prisma.license.findUniqueOrThrow({ where: { id: license.id } });
+          const held = await prisma.installation.count({ where: { licenseId: license.id, status: { not: 'DEACTIVATED' } } });
+          expect(held).toBeLessThanOrEqual(activationLimit);
         }
       });
 

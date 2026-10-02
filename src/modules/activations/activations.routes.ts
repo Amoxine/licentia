@@ -222,6 +222,17 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         // Lock the license row to prevent race conditions on parallel activations
         await tx.$queryRawUnsafe(`SELECT id FROM "licenses" WHERE id = $1 FOR UPDATE`, license.id);
 
+        // The checks above read the license before the lock: an admin suspend/revoke/limit change can commit while
+        // this waits for it. Re-check on the locked row so the committed change wins.
+        const locked = await tx.license.findUniqueOrThrow({
+          where: { id: license.id },
+          select: { status: true, validFrom: true, validUntil: true, activationLimit: true },
+        });
+        const unusableNow = licenseUnusableReason(locked, now);
+        if (unusableNow) {
+          throw Object.assign(new Error('LICENSE_UNUSABLE'), { unusable: unusableNow });
+        }
+
         // Re-read/retrieve installation details inside transaction
         const existingInstallation = await tx.installation.findUnique({
           where: { installationCode: installationId },
@@ -254,7 +265,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
             },
           });
 
-          if (occupiedSlotsCount >= license.activationLimit) {
+          if (occupiedSlotsCount >= locked.activationLimit) {
             throw new Error('LICENSE_ACTIVATION_LIMIT_REACHED');
           }
         }
@@ -317,6 +328,10 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         return inst;
       });
     } catch (err: any) {
+      if (err.message === 'LICENSE_UNUSABLE') {
+        fastify.metrics.activationFailure(err.unusable.code);
+        return reply.status(400).send(err.unusable);
+      }
       if (err.message === 'LICENSE_INSTALLATION_MISMATCH') {
         fastify.metrics.activationFailure('LICENSE_INSTALLATION_MISMATCH');
         return reply.status(400).send({

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { stubHydra, unstubHydra, lastIntrospectInit } from '../support/hydra-stub';
+import { stubHydra, unstubHydra, lastIntrospectInit, lastIntrospectUrl } from '../support/hydra-stub';
 import { app } from '../../src/app';
 import { prisma } from '../../src/shared/infrastructure/database/prisma';
 
@@ -71,6 +71,8 @@ describe('Vendor Administration Integration Tests', () => {
         headers: { authorization: `Bearer ${adminToken}` },
       });
 
+      // Hydra 2.x only answers under /admin; the legacy path 307-redirects, which the app refuses.
+      expect(lastIntrospectUrl()).toBe('http://hydra.test/admin/oauth2/introspect');
       const init = lastIntrospectInit();
       expect(init?.method).toBe('POST');
       expect(new Headers(init?.headers).get('content-type')).toBe('application/x-www-form-urlencoded');

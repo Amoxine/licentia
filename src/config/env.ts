@@ -54,7 +54,7 @@ const envSchema = z.object({
   } else if (hydra.username || hydra.password) {
     fail('HYDRA_ADMIN_URL', 'must not embed credentials');
   } else if (/[?#]/.test(val.HYDRA_ADMIN_URL ?? '')) {
-    // `${HYDRA_ADMIN_URL}/oauth2/introspect` would be built wrongly.
+    // `${HYDRA_ADMIN_URL}/admin/oauth2/introspect` would be built wrongly.
     fail('HYDRA_ADMIN_URL', 'must not contain a query or fragment');
   }
 

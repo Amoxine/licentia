@@ -10,7 +10,7 @@ export async function recordSignal(
   db: Pick<Prisma.TransactionClient, 'licenseEvent'>,
   metrics: FastifyInstance['metrics'],
   event: Prisma.LicenseEventUncheckedCreateInput,
-  count: { activationFailure?: string; renewalFailure?: string; fraud?: string },
+  count: { activationFailure?: string; renewalFailure?: string; fraud?: string } = {},
 ): Promise<void> {
   await db.licenseEvent.create({ data: event });
   if (count.activationFailure) metrics.activationFailure(count.activationFailure);
