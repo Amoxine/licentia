@@ -16,6 +16,7 @@ function fakes(createFails = false) {
     activationFailure: (reason: string) => calls.push(['activationFailure', reason]),
     renewalSuccess: () => calls.push(['renewalSuccess']),
     renewalFailure: (reason: string) => calls.push(['renewalFailure', reason]),
+    heartbeatFailure: (reason: string) => calls.push(['heartbeatFailure', reason]),
     recordFraud: (type: string, severity: string) => calls.push(['fraud', type, severity]),
   };
   return { calls, db, metrics };
@@ -44,6 +45,15 @@ describe('recordSignal', () => {
     const { calls, db, metrics } = fakes();
     await recordSignal(db, metrics, { ...event, severity: 'WARNING' }, { activationFailure: 'X' });
     expect(calls.slice(1)).toEqual([['activationFailure', 'X']]);
+  });
+
+  it('bumps the heartbeat failure counter', async () => {
+    const { calls, db, metrics } = fakes();
+    await recordSignal(db, metrics, event, { heartbeatFailure: 'DEACTIVATED_INSTALLATION_USAGE', fraud: 'DEACTIVATED_INSTALLATION_USAGE' });
+    expect(calls.slice(1)).toEqual([
+      ['heartbeatFailure', 'DEACTIVATED_INSTALLATION_USAGE'],
+      ['fraud', 'DEACTIVATED_INSTALLATION_USAGE', 'CRITICAL'],
+    ]);
   });
 
   it('bumps no counter when the event insert fails', async () => {

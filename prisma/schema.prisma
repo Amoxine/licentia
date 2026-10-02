@@ -119,6 +119,7 @@ model Installation {
   lastIpHash           String?
   lastVersion          String?
   lastLeaseSequence    Int                @default(0)
+  lastUsage            Json?
 
   deactivatedAt        DateTime?
 
@@ -178,6 +179,7 @@ model LicenseEvent {
   @@index([type])
   @@index([severity])
   @@index([occurredAt])
+  @@index([createdAt, id])
   @@map("license_events")
 }
 

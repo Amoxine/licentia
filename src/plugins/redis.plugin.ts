@@ -6,12 +6,15 @@ import { env } from '../config/env';
 export interface RedisService {
   set(key: string, val: string, ttlSeconds: number): Promise<void>;
   get(key: string): Promise<string | null>;
+  // Reads and deletes in one step, so of concurrent callers only one gets the value (Redis GETDEL, needs Redis >= 6.2;
+  // compose pins redis:7-alpine).
+  getdel(key: string): Promise<string | null>;
   del(key: string): Promise<void>;
   isFallback: boolean;
   disconnect?(): Promise<void>;
 }
 
-class InMemoryRedisService implements RedisService {
+export class InMemoryRedisService implements RedisService {
   private map = new Map<string, { val: string; expiresAt: number }>();
   isFallback = true;
 
@@ -30,6 +33,14 @@ class InMemoryRedisService implements RedisService {
     return item.val;
   }
 
+  // No await between the read and the delete: nothing else runs in between.
+  async getdel(key: string): Promise<string | null> {
+    const item = this.map.get(key);
+    this.map.delete(key);
+    if (!item || Date.now() > item.expiresAt) return null;
+    return item.val;
+  }
+
   async del(key: string): Promise<void> {
     this.map.delete(key);
   }
@@ -45,6 +56,10 @@ class RealRedisService implements RedisService {
 
   async get(key: string): Promise<string | null> {
     return await this.client.get(key);
+  }
+
+  async getdel(key: string): Promise<string | null> {
+    return await this.client.getdel(key);
   }
 
   async del(key: string): Promise<void> {

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { prisma } from '../../shared/infrastructure/database/prisma';
 import { env } from '../../config/env';
 import { recordSignal } from '../../shared/signals';
+import { int, text } from '../../shared/validation';
 import { Permission, permissionsFor } from './permissions';
 import {
   generateLicenseKey,
@@ -136,12 +137,6 @@ function parse<S extends z.ZodTypeAny>(schema: S, value: unknown): z.infer<S> {
   if (!result.success) throw new Reject(400, { code: 'BAD_REQUEST', errors: result.error.errors });
   return result.data;
 }
-
-// Bounded text Postgres can store: its TEXT and JSONB reject NUL anywhere in a string.
-const text = (max: number, min = 1) =>
-  z.string().min(min).max(max).refine((s) => !s.includes('\u0000'), 'Must not contain NUL characters.');
-
-const int = (min: number, max: number) => z.number().int().min(min).max(max);
 
 // A bounded ISO-8601 UTC timestamp, normalised (e.g. extra fractional digits dropped) so events store exactly what is used.
 const isoDateTime = z.string().max(35).datetime().transform((s) => new Date(s).toISOString());
@@ -380,6 +375,9 @@ export async function adminRoutes(fastify: FastifyInstance) {
     const updates = parse(updateCustomerSchema, request.body);
 
     return prisma.$transaction(async (tx) => {
+      // Activations and renewals hold this row FOR SHARE while they check the status, so a suspension waits for
+      // them and they see it once it commits. Only this lock is taken here (order elsewhere: license → customer).
+      await tx.$queryRaw`SELECT id FROM "customers" WHERE id = ${id} FOR UPDATE`;
       const customer = await tx.customer.findUnique({ where: { id } });
       if (!customer) throw notFound('Customer');
       const updated = await tx.customer.update({ where: { id }, data: updates });

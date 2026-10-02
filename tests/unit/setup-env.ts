@@ -14,6 +14,7 @@ process.env.LICENSE_PRODUCT_CODE = 'qbus-platform';
 process.env.LICENSE_LEASE_HOURS = '24';
 process.env.LICENSE_CHALLENGE_TTL_SECONDS = '300';
 process.env.LICENSE_DEFAULT_GRACE_HOURS = '72';
+process.env.HEARTBEAT_MAX_SKEW_SECONDS = '300';
 process.env.LICENTIA_VERSION = '1.0.0';
 process.env.LOG_LEVEL = 'info';
 // Unset optional vars are pinned to '' (not deleted) for the same reason: a dev .env must not

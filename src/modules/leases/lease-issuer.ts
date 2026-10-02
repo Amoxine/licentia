@@ -1,4 +1,4 @@
-import { Customer, License, LicenseEntitlement, LicenseLimit, Product } from '@prisma/client';
+import { Customer, License, LicenseEntitlement, LicenseLimit, Prisma, Product } from '@prisma/client';
 import { env } from '../../config/env';
 import { signLease } from '../../shared/infrastructure/crypto/ed25519.service';
 
@@ -11,6 +11,10 @@ type LeaseLicense = Pick<License, 'id' | 'edition'> & {
   entitlements: Pick<LicenseEntitlement, 'feature' | 'enabled'>[];
   limits: Pick<LicenseLimit, 'name' | 'value'>[];
 };
+
+// An installation's current lease: activation and renewal replace its lease rows with the one they issue.
+export const currentLeaseOf = (db: Pick<Prisma.TransactionClient, 'licenseLease'>, installationId: string) =>
+  db.licenseLease.findFirst({ where: { installationId }, orderBy: { sequence: 'desc' } });
 
 // Expiry of a lease issued at `now` (whole seconds), for the LicenseLease row and the `exp` claim.
 export function leaseExpiry(now: Date): Date {

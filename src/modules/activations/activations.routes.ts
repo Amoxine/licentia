@@ -1,27 +1,28 @@
 import { FastifyInstance } from 'fastify';
-import { Installation } from '@prisma/client';
+import { CustomerStatus, Installation } from '@prisma/client';
 import { z } from 'zod';
 import * as crypto from 'crypto';
 import { env } from '../../config/env';
 import { prisma } from '../../shared/infrastructure/database/prisma';
 import { hashLicenseKey, verifyInstallationSignature } from '../../shared/infrastructure/crypto/ed25519.service';
 import { licenseUnusableReason } from '../licenses/license-guard';
-import { issueLease, leaseExpiry } from '../leases/lease-issuer';
+import { currentLeaseOf, issueLease, leaseExpiry } from '../leases/lease-issuer';
 import { recordSignal } from '../../shared/signals';
+import { text } from '../../shared/validation';
 
 const challengeSchema = z.object({
-  installationId: z.string().min(1).max(128),
-  productCode: z.string().min(1).max(128),
+  installationId: text(128),
+  productCode: text(128),
 });
 
 const activateSchema = z.object({
-  licenseKey: z.string().min(1).max(256),
-  installationId: z.string().min(1).max(128),
-  publicKey: z.string().min(1).max(2048),
-  publicKeyThumbprint: z.string().min(1).max(128),
-  challengeId: z.string().min(1).max(256),
-  signature: z.string().min(1).max(1024),
-  clientVersion: z.string().min(1).max(64),
+  licenseKey: text(256),
+  installationId: text(128),
+  publicKey: text(2048),
+  publicKeyThumbprint: text(128),
+  challengeId: text(256),
+  signature: text(1024),
+  clientVersion: text(64),
 });
 
 export async function activationsRoutes(fastify: FastifyInstance) {
@@ -104,8 +105,9 @@ export async function activationsRoutes(fastify: FastifyInstance) {
     const parts = challengeId.split('_');
     const expiresAtMs = parts.length >= 3 ? parseInt(parts[2], 10) : NaN;
 
-    // Retrieve challenge details
-    const challengeDataStr = await fastify.redis.get(`challenge:${challengeId}`);
+    // Retrieve and consume the challenge in one step: of concurrent requests carrying it, only one gets it, and it is
+    // gone even if a later check fails (no retries against the same challenge).
+    const challengeDataStr = await fastify.redis.getdel(`challenge:${challengeId}`);
     if (!challengeDataStr) {
       const isTimestampValid = !isNaN(expiresAtMs) && expiresAtMs > 1e12;
       if (isTimestampValid && Date.now() > expiresAtMs) {
@@ -124,9 +126,6 @@ export async function activationsRoutes(fastify: FastifyInstance) {
     }
 
     const challenge = JSON.parse(challengeDataStr);
-
-    // Consume challenge immediately to prevent replay attacks on subsequent validation failures
-    await fastify.redis.del(`challenge:${challengeId}`);
 
     // Verify challenge matches the requested parameters
     if (challenge.installationId !== installationId) {
@@ -208,7 +207,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
 
     // Verify status
     const now = new Date();
-    const unusable = licenseUnusableReason(license, now);
+    const unusable = licenseUnusableReason(license, now, license.customer.status);
     if (unusable) {
       fastify.metrics.activationFailure(unusable.code);
       return reply.status(400).send(unusable);
@@ -216,19 +215,24 @@ export async function activationsRoutes(fastify: FastifyInstance) {
 
     // Setup signed lease metadata
     const leaseId = `les_${crypto.randomBytes(16).toString('hex')}`;
+    let sequence: number;
 
     try {
-      await prisma.$transaction(async (tx) => {
+      sequence = await prisma.$transaction(async (tx) => {
         // Lock the license row to prevent race conditions on parallel activations
         await tx.$queryRawUnsafe(`SELECT id FROM "licenses" WHERE id = $1 FOR UPDATE`, license.id);
+        // Then the customer row (order: license → customer → installation). FOR SHARE: activations and renewals
+        // of the customer's licenses do not block each other, only the admin customer update does.
+        const [customer] = await tx.$queryRaw<{ status: CustomerStatus }[]>`
+          SELECT status FROM "customers" WHERE id = ${license.customerId} FOR SHARE`;
 
-        // The checks above read the license before the lock: an admin suspend/revoke/limit change can commit while
-        // this waits for it. Re-check on the locked row so the committed change wins.
+        // The checks above read the license and customer before the locks: an admin suspend/revoke/limit change can
+        // commit while this waits for them. Re-check on the locked rows so the committed change wins.
         const locked = await tx.license.findUniqueOrThrow({
           where: { id: license.id },
           select: { status: true, validFrom: true, validUntil: true, activationLimit: true },
         });
-        const unusableNow = licenseUnusableReason(locked, now);
+        const unusableNow = licenseUnusableReason(locked, now, customer.status);
         if (unusableNow) {
           throw Object.assign(new Error('LICENSE_UNUSABLE'), { unusable: unusableNow });
         }
@@ -270,6 +274,16 @@ export async function activationsRoutes(fastify: FastifyInstance) {
           }
         }
 
+        // The lease a re-activation replaces (deleted below)
+        const replaced = existingInstallation && await currentLeaseOf(tx, existingInstallation.id);
+
+        // A re-activation continues the lease sequence (decision D17), so a client never sees it go backwards. It is
+        // past both the row's and the lease's sequence, so a hand-edited row cannot make one repeat; the license lock
+        // serialises every writer of either. A new installation starts at 0.
+        const sequence = existingInstallation
+          ? Math.max(existingInstallation.lastLeaseSequence, replaced?.sequence ?? -1) + 1
+          : 0;
+
         const ipHash = crypto.createHash('sha256').update(request.ip || '127.0.0.1').digest('hex');
         const inst = await tx.installation.upsert({
           where: { installationCode: installationId },
@@ -277,6 +291,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
             lastSeenAt: now,
             lastIpHash: ipHash,
             lastVersion: clientVersion,
+            lastLeaseSequence: sequence,
           },
           create: {
             installationCode: installationId,
@@ -288,10 +303,26 @@ export async function activationsRoutes(fastify: FastifyInstance) {
             lastSeenAt: now,
             lastIpHash: ipHash,
             lastVersion: clientVersion,
+            lastLeaseSequence: sequence,
           },
         });
 
         assertSameActiveInstallation(inst);
+
+        // Replacing a lease that has not expired yet: another machine may still be running with this installationId
+        if (replaced && replaced.expiresAt > now) {
+          await recordSignal(tx, fastify.metrics, {
+            licenseId: license.id,
+            installationId: inst.id,
+            type: 'DUPLICATE_CONCURRENT_INSTALLATION',
+            severity: 'WARNING',
+            metadata: {
+              installationCode: installationId,
+              previousSequence: replaced.sequence,
+              replacedLeaseExpiresAt: replaced.expiresAt.toISOString(),
+            },
+          }, {});
+        }
 
         // Clean up older leases for this installation to prevent unique constraint conflicts on reactivation
         await tx.licenseLease.deleteMany({
@@ -304,7 +335,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
             leaseId,
             licenseId: license.id,
             installationId: inst.id,
-            sequence: 0,
+            sequence,
             issuedAt: now,
             expiresAt: leaseExpiry(now),
           },
@@ -321,11 +352,13 @@ export async function activationsRoutes(fastify: FastifyInstance) {
               installationCode: installationId,
               clientVersion,
               leaseId,
+              reactivation: existingInstallation !== null,
+              previousSequence: replaced?.sequence ?? null,
             },
           },
         });
 
-        return inst;
+        return sequence;
       });
     } catch (err: any) {
       if (err.message === 'LICENSE_UNUSABLE') {
@@ -375,7 +408,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
       throw err;
     }
 
-    const issued = await issueLease(license, { leaseId, installationId, thumbprint: publicKeyThumbprint, sequence: 0, now });
+    const issued = await issueLease(license, { leaseId, installationId, thumbprint: publicKeyThumbprint, sequence, now });
 
     // Record activation success metric!
     fastify.metrics.activationSuccess(license.product.code, license.edition);

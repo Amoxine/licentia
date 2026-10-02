@@ -1,46 +1,102 @@
 import { FastifyInstance } from 'fastify';
+import { CustomerStatus, Installation, License, LicenseLease, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import * as crypto from 'crypto';
 import { env } from '../../config/env';
 import { prisma } from '../../shared/infrastructure/database/prisma';
 import { verifyInstallationSignature } from '../../shared/infrastructure/crypto/ed25519.service';
 import { licenseUnusableReason } from '../licenses/license-guard';
-import { issueLease, leaseExpiry } from './lease-issuer';
+import { currentLeaseOf, issueLease, leaseExpiry } from './lease-issuer';
 import { recordSignal } from '../../shared/signals';
+import { int, text } from '../../shared/validation';
+
+const int4 = int(0, 2_147_483_647);
 
 const renewalChallengeSchema = z.object({
-  installationId: z.string().min(1),
-  leaseId: z.string().min(1),
+  installationId: text(128),
+  leaseId: text(128),
 });
 
 const usageSchema = z.object({
-  tenants: z.number().int().nonnegative().optional(),
-  users: z.number().int().nonnegative().optional(),
-  vehicles: z.number().int().nonnegative().optional(),
-  drivers: z.number().int().nonnegative().optional(),
-  students: z.number().int().nonnegative().optional(),
-  mobileDevices: z.number().int().nonnegative().optional(),
+  tenants: int4.optional(),
+  users: int4.optional(),
+  vehicles: int4.optional(),
+  drivers: int4.optional(),
+  students: int4.optional(),
+  mobileDevices: int4.optional(),
 }).optional();
 
 const renewSchema = z.object({
-  installationId: z.string().min(1),
-  currentLeaseId: z.string().min(1),
-  currentLeaseSequence: z.number().int().nonnegative(),
-  challengeId: z.string().min(1),
-  signature: z.string().min(1),
-  clientVersion: z.string().min(1),
+  installationId: text(128),
+  currentLeaseId: text(128),
+  currentLeaseSequence: int4,
+  challengeId: text(256),
+  signature: text(1024),
+  clientVersion: text(64),
   usage: usageSchema,
 });
 
 const heartbeatSchema = z.object({
-  installationId: z.string().min(1),
-  leaseId: z.string().min(1),
-  leaseSequence: z.number().int().nonnegative(),
-  clientVersion: z.string().min(1),
+  installationId: text(128),
+  leaseId: text(128),
+  leaseSequence: int4,
+  clientVersion: text(64),
   usage: usageSchema,
-  timestamp: z.string().datetime(),
-  signature: z.string().min(1),
+  timestamp: z.string().max(35).datetime(),
+  signature: text(1024),
 });
+
+// A refused renewal: the 400 body, and the signal (CRITICAL event + fraud counter) recorded for it, if any.
+type Refusal = { body: { code: string; message: string }; signal?: { type: string; metadata: Prisma.InputJsonObject } };
+
+// Thrown inside the renewal transaction to roll it back; answered after the rollback.
+class Refused extends Error {
+  constructor(readonly refusal: Refusal) {
+    super(refusal.body.code);
+  }
+}
+
+// What a renewal must pass on these rows; null when it may proceed. Checked on rows read before the license lock
+// (fast fail), then again on rows re-read under it: a revoke, suspend, block or concurrent renewal can commit while
+// the renewal waits for the lock, and the committed change wins, answered as if it had come first.
+function renewalRefusal(
+  request: { installationCode: string; currentLeaseId: string; currentLeaseSequence: number; now: Date },
+  installation: Pick<Installation, 'status'>,
+  license: Pick<License, 'status' | 'validFrom' | 'validUntil'>,
+  customerStatus: CustomerStatus,
+  currentLease: Pick<LicenseLease, 'leaseId' | 'sequence'> | null,
+): Refusal | null {
+  const { installationCode, currentLeaseId, currentLeaseSequence, now } = request;
+  if (installation.status !== 'ACTIVE') {
+    return {
+      body: { code: 'DEACTIVATED_INSTALLATION_USAGE', message: `Installation is not active. Status: ${installation.status}` },
+      signal: { type: 'DEACTIVATED_INSTALLATION_USAGE', metadata: { installationCode, status: installation.status } },
+    };
+  }
+
+  const unusable = licenseUnusableReason(license, now, customerStatus);
+  if (unusable) {
+    return {
+      body: unusable,
+      signal: unusable.code === 'LICENSE_REVOKED' ? { type: 'REVOKED_LICENSE_USAGE', metadata: { installationCode } } : undefined,
+    };
+  }
+
+  if (!currentLease) {
+    return { body: { code: 'LICENSE_LEASE_INVALID', message: 'Current lease not found.' } };
+  }
+
+  // Only the current lease renews: a wrong sequence, or a lease another renewal replaced after this one's challenge
+  // was issued, is a rollback. (The challenge already tied currentLeaseId to this installation.)
+  if (currentLease.leaseId !== currentLeaseId || currentLease.sequence !== currentLeaseSequence) {
+    return {
+      body: { code: 'LEASE_SEQUENCE_ROLLBACK', message: 'Lease sequence mismatch or rollback detected.' },
+      signal: { type: 'LEASE_SEQUENCE_ROLLBACK', metadata: { currentLeaseSequence, dbSequence: currentLease.sequence } },
+    };
+  }
+
+  return null;
+}
 
 export async function leasesRoutes(fastify: FastifyInstance) {
   // POST /v1/leases/renewal-challenges
@@ -98,52 +154,37 @@ export async function leasesRoutes(fastify: FastifyInstance) {
       });
     }
 
+    // This request carries no signature, so its refusals are only counted: an event here would let anyone who knows
+    // an installationId flood CRITICAL events attributed to it (decision D16). /v1/leases/renew records them once the
+    // installation's signature has verified.
+
     // Verify lease belongs to installation
     if (lease.installationId !== installation.id) {
-      await recordSignal(prisma, fastify.metrics, {
-        licenseId: installation.licenseId,
-        installationId: installation.id,
-        type: 'LEASE_INSTALLATION_MISMATCH',
-        severity: 'CRITICAL',
-        metadata: { installationCode: installationId, requestLeaseId: leaseId },
-      }, { renewalFailure: 'LEASE_INSTALLATION_MISMATCH', fraud: 'LEASE_INSTALLATION_MISMATCH' });
+      fastify.metrics.renewalFailure('LEASE_INSTALLATION_MISMATCH');
+      fastify.metrics.recordFraud('LEASE_INSTALLATION_MISMATCH', 'CRITICAL');
       return reply.status(400).send({
         code: 'LEASE_INSTALLATION_MISMATCH',
         message: 'Lease does not belong to the requested installation.',
       });
     }
 
-    // Check if installation is active
+    // Check if installation is active (without saying which status: the caller is not authenticated)
     if (installation.status !== 'ACTIVE') {
-      await recordSignal(prisma, fastify.metrics, {
-        licenseId: installation.licenseId,
-        installationId: installation.id,
-        type: 'DEACTIVATED_INSTALLATION_USAGE',
-        severity: 'CRITICAL',
-        metadata: { installationCode: installationId, status: installation.status },
-      }, { renewalFailure: 'DEACTIVATED_INSTALLATION_USAGE', fraud: 'DEACTIVATED_INSTALLATION_USAGE' });
+      fastify.metrics.renewalFailure('DEACTIVATED_INSTALLATION_USAGE');
+      fastify.metrics.recordFraud('DEACTIVATED_INSTALLATION_USAGE', 'CRITICAL');
       return reply.status(400).send({
         code: 'DEACTIVATED_INSTALLATION_USAGE',
-        message: `Installation is not active. Status: ${installation.status}`,
+        message: 'Installation is not active.',
       });
     }
 
     // Check if license is active
     const license = installation.license;
     const now = new Date();
-    const unusable = licenseUnusableReason(license, now);
+    const unusable = licenseUnusableReason(license, now, license.customer.status);
     if (unusable) {
-      if (unusable.code === 'LICENSE_REVOKED') {
-        await recordSignal(prisma, fastify.metrics, {
-          licenseId: license.id,
-          installationId: installation.id,
-          type: 'REVOKED_LICENSE_USAGE',
-          severity: 'CRITICAL',
-          metadata: { installationCode: installationId },
-        }, { renewalFailure: 'LICENSE_REVOKED', fraud: 'REVOKED_LICENSE_USAGE' });
-      } else {
-        fastify.metrics.renewalFailure(unusable.code);
-      }
+      fastify.metrics.renewalFailure(unusable.code);
+      if (unusable.code === 'LICENSE_REVOKED') fastify.metrics.recordFraud('REVOKED_LICENSE_USAGE', 'CRITICAL');
       return reply.status(400).send(unusable);
     }
 
@@ -201,8 +242,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
       usage,
     } = parseResult.data;
 
-    // Retrieve challenge details
-    const challengeDataStr = await fastify.redis.get(`challenge:${challengeId}`);
+    // Retrieve and consume the challenge in one step: of concurrent requests carrying it, only one gets it
+    const challengeDataStr = await fastify.redis.getdel(`challenge:${challengeId}`);
     if (!challengeDataStr) {
       fastify.metrics.renewalFailure('LICENSE_ACTIVATION_CHALLENGE_INVALID');
       return reply.status(400).send({
@@ -212,9 +253,6 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     }
 
     const challenge = JSON.parse(challengeDataStr);
-
-    // Consume challenge immediately to prevent replay attempts
-    await fastify.redis.del(`challenge:${challengeId}`);
 
     // Verify challenge matches the requested parameters
     if (challenge.installationId !== installationId || challenge.leaseId !== currentLeaseId) {
@@ -248,57 +286,41 @@ export async function leasesRoutes(fastify: FastifyInstance) {
       });
     }
 
-    // Verify signature
+    // Verify signature. Anyone can obtain an unsigned challenge, so until the signature verifies the caller is anonymous:
+    // a failure is counted, never recorded as an event (decision D19, as for heartbeats).
     const challengePayload = `${challengeId}.${challenge.nonce}.${installationId}.${currentLeaseId}.${currentLeaseSequence}.${clientVersion}`;
     const isValidSignature = verifyInstallationSignature(challengePayload, signature, installation.publicKey);
     if (!isValidSignature) {
-      await recordSignal(prisma, fastify.metrics, {
-        licenseId: installation.licenseId,
-        installationId: installation.id,
-        type: 'INVALID_INSTALLATION_SIGNATURE',
-        severity: 'CRITICAL',
-        metadata: { installationCode: installationId, challengeId },
-      }, { renewalFailure: 'INVALID_INSTALLATION_SIGNATURE', fraud: 'INVALID_INSTALLATION_SIGNATURE' });
+      fastify.metrics.renewalFailure('INVALID_INSTALLATION_SIGNATURE');
+      fastify.metrics.recordFraud('INVALID_INSTALLATION_SIGNATURE', 'CRITICAL');
       return reply.status(400).send({
         code: 'INVALID_INSTALLATION_SIGNATURE',
         message: 'Challenge signature verification failed.',
       });
     }
 
-    // Verify installation status
-    if (installation.status !== 'ACTIVE') {
-      await recordSignal(prisma, fastify.metrics, {
-        licenseId: installation.licenseId,
-        installationId: installation.id,
-        type: 'DEACTIVATED_INSTALLATION_USAGE',
-        severity: 'CRITICAL',
-        metadata: { installationCode: installationId, status: installation.status },
-      }, { renewalFailure: 'DEACTIVATED_INSTALLATION_USAGE', fraud: 'DEACTIVATED_INSTALLATION_USAGE' });
-      return reply.status(400).send({
-        code: 'DEACTIVATED_INSTALLATION_USAGE',
-        message: `Installation is not active. Status: ${installation.status}`,
-      });
-    }
-
     const license = installation.license;
-
-    // Verify license status
     const now = new Date();
-    const unusable = licenseUnusableReason(license, now);
-    if (unusable) {
-      if (unusable.code === 'LICENSE_REVOKED') {
+    const checked = { installationCode: installationId, currentLeaseId, currentLeaseSequence, now };
+
+    const refuse = async ({ body, signal }: Refusal) => {
+      if (signal) {
         await recordSignal(prisma, fastify.metrics, {
           licenseId: license.id,
           installationId: installation.id,
-          type: 'REVOKED_LICENSE_USAGE',
+          type: signal.type,
           severity: 'CRITICAL',
-          metadata: { installationCode: installationId },
-        }, { renewalFailure: 'LICENSE_REVOKED', fraud: 'REVOKED_LICENSE_USAGE' });
+          metadata: signal.metadata,
+        }, { renewalFailure: body.code, fraud: signal.type });
       } else {
-        fastify.metrics.renewalFailure(unusable.code);
+        fastify.metrics.renewalFailure(body.code);
       }
-      return reply.status(400).send(unusable);
-    }
+      return reply.status(400).send(body);
+    };
+
+    // Installation status, license status and validity, customer status, current lease and sequence
+    const refusal = renewalRefusal(checked, installation, license, license.customer.status, await currentLeaseOf(prisma, installation.id));
+    if (refusal) return refuse(refusal);
 
     // Check usage limits if usage is passed and we enforce limits
     if (usage) {
@@ -327,100 +349,82 @@ export async function leasesRoutes(fastify: FastifyInstance) {
       }
     }
 
-    // Check current lease
-    const dbLease = await prisma.licenseLease.findUnique({
-      where: { leaseId: currentLeaseId },
-    });
-
-    if (!dbLease) {
-      fastify.metrics.renewalFailure('LICENSE_LEASE_INVALID');
-      return reply.status(400).send({
-        code: 'LICENSE_LEASE_INVALID',
-        message: 'Current lease not found.',
-      });
-    }
-
-    if (dbLease.installationId !== installation.id) {
-      await recordSignal(prisma, fastify.metrics, {
-        licenseId: license.id,
-        installationId: installation.id,
-        type: 'LEASE_INSTALLATION_MISMATCH',
-        severity: 'CRITICAL',
-        metadata: { currentLeaseId, installationCode: installationId },
-      }, { renewalFailure: 'LEASE_INSTALLATION_MISMATCH', fraud: 'LEASE_INSTALLATION_MISMATCH' });
-      return reply.status(400).send({
-        code: 'LEASE_INSTALLATION_MISMATCH',
-        message: 'Lease installation mismatch.',
-      });
-    }
-
-    // Sequence checks: prevent rollbacks
-    if (currentLeaseSequence < dbLease.sequence || currentLeaseSequence !== dbLease.sequence) {
-      await recordSignal(prisma, fastify.metrics, {
-        licenseId: license.id,
-        installationId: installation.id,
-        type: 'LEASE_SEQUENCE_ROLLBACK',
-        severity: 'CRITICAL',
-        metadata: { currentLeaseSequence, dbSequence: dbLease.sequence },
-      }, { renewalFailure: 'LEASE_SEQUENCE_ROLLBACK', fraud: 'LEASE_SEQUENCE_ROLLBACK' });
-      return reply.status(400).send({
-        code: 'LEASE_SEQUENCE_ROLLBACK',
-        message: 'Lease sequence mismatch or rollback detected.',
-      });
-    }
-
     const nextSequence = currentLeaseSequence + 1;
     const newLeaseId = `les_${crypto.randomBytes(16).toString('hex')}`;
 
     // DB updates in transaction with row locking
-    await prisma.$transaction(async (tx) => {
-      await tx.$queryRawUnsafe(`SELECT id FROM "licenses" WHERE id = $1 FOR UPDATE`, license.id);
+    try {
+      await prisma.$transaction(async (tx) => {
+        await tx.$queryRawUnsafe(`SELECT id FROM "licenses" WHERE id = $1 FOR UPDATE`, license.id);
+        // Then the customer row, as in activation (order: license → customer → installation)
+        const [customer] = await tx.$queryRaw<{ status: CustomerStatus }[]>`
+          SELECT status FROM "customers" WHERE id = ${license.customerId} FOR SHARE`;
 
-      const ipHash = crypto.createHash('sha256').update(request.ip || '127.0.0.1').digest('hex');
-      await tx.installation.update({
-        where: { id: installation.id },
-        data: {
-          lastSeenAt: now,
-          lastIpHash: ipHash,
-          lastVersion: clientVersion,
-          lastLeaseSequence: nextSequence,
-        },
-      });
+        // What is checked here (license status and validity, installation status, lease rows) is written only under the
+        // license lock, so it stays as read until commit. Heartbeats update the installation row without the lock, but
+        // only its activity columns (lastSeenAt, lastIpHash, lastVersion, lastUsage), which nothing here reads.
+        const lockedLicense = await tx.license.findUniqueOrThrow({
+          where: { id: license.id },
+          select: { status: true, validFrom: true, validUntil: true },
+        });
+        const lockedInstallation = await tx.installation.findUniqueOrThrow({
+          where: { id: installation.id },
+          select: { status: true },
+        });
+        const refusalNow = renewalRefusal(
+          checked, lockedInstallation, lockedLicense, customer.status, await currentLeaseOf(tx, installation.id));
+        if (refusalNow) throw new Refused(refusalNow);
 
-      // Delete old leases for this installation to prevent unique constraint conflicts
-      await tx.licenseLease.deleteMany({
-        where: { installationId: installation.id },
-      });
-
-      // Create next lease
-      await tx.licenseLease.create({
-        data: {
-          leaseId: newLeaseId,
-          licenseId: license.id,
-          installationId: installation.id,
-          sequence: nextSequence,
-          issuedAt: now,
-          expiresAt: leaseExpiry(now),
-        },
-      });
-
-      // Log event
-      await tx.licenseEvent.create({
-        data: {
-          licenseId: license.id,
-          installationId: installation.id,
-          type: 'LICENSE_RENEWED',
-          severity: 'INFO',
-          metadata: {
-            clientVersion,
-            oldLeaseId: currentLeaseId,
-            newLeaseId,
-            sequence: nextSequence,
-            usage,
+        const ipHash = crypto.createHash('sha256').update(request.ip || '127.0.0.1').digest('hex');
+        await tx.installation.update({
+          where: { id: installation.id },
+          data: {
+            lastSeenAt: now,
+            lastIpHash: ipHash,
+            lastVersion: clientVersion,
+            lastLeaseSequence: nextSequence,
           },
-        },
+        });
+
+        // Delete old leases for this installation to prevent unique constraint conflicts
+        await tx.licenseLease.deleteMany({
+          where: { installationId: installation.id },
+        });
+
+        // Create next lease
+        await tx.licenseLease.create({
+          data: {
+            leaseId: newLeaseId,
+            licenseId: license.id,
+            installationId: installation.id,
+            sequence: nextSequence,
+            issuedAt: now,
+            expiresAt: leaseExpiry(now),
+          },
+        });
+
+        // Log event
+        await tx.licenseEvent.create({
+          data: {
+            licenseId: license.id,
+            installationId: installation.id,
+            type: 'LICENSE_RENEWED',
+            severity: 'INFO',
+            metadata: {
+              clientVersion,
+              oldLeaseId: currentLeaseId,
+              newLeaseId,
+              sequence: nextSequence,
+              usage,
+            },
+          },
+        });
       });
-    });
+    } catch (err) {
+      // Rolled back: the refusal's event is written outside the transaction
+      if (err instanceof Refused) return refuse(err.refusal);
+      throw err;
+    }
 
     const issued = await issueLease(license, {
       leaseId: newLeaseId,
@@ -446,6 +450,7 @@ export async function leasesRoutes(fastify: FastifyInstance) {
   }, async (request, reply) => {
     const parseResult = heartbeatSchema.safeParse(request.body);
     if (!parseResult.success) {
+      fastify.metrics.heartbeatFailure('BAD_REQUEST');
       return reply.status(400).send({
         code: 'BAD_REQUEST',
         message: 'Invalid request payload.',
@@ -466,19 +471,22 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     // Lookup installation
     const installation = await prisma.installation.findUnique({
       where: { installationCode: installationId },
+      include: { license: { include: { customer: true } } },
     });
 
     if (!installation) {
+      fastify.metrics.heartbeatFailure('UNKNOWN_INSTALLATION');
       return reply.status(400).send({
         code: 'UNKNOWN_INSTALLATION',
         message: 'Installation not found.',
       });
     }
 
-    // Verify signature
+    // Verify signature. Until it verifies the caller is anonymous, so a failure is counted, never recorded as an event.
     const heartbeatPayload = `${installationId}.${leaseId}.${leaseSequence}.${clientVersion}.${timestamp}`;
     const isValidSignature = verifyInstallationSignature(heartbeatPayload, signature, installation.publicKey);
     if (!isValidSignature) {
+      fastify.metrics.heartbeatFailure('INVALID_INSTALLATION_SIGNATURE');
       fastify.metrics.recordFraud('INVALID_HEARTBEAT_SIGNATURE', 'CRITICAL');
       return reply.status(400).send({
         code: 'INVALID_INSTALLATION_SIGNATURE',
@@ -486,32 +494,59 @@ export async function leasesRoutes(fastify: FastifyInstance) {
       });
     }
 
-    // Update installation status/activity details
+    // Right after the signature, before any status check: a captured heartbeat replayed later is refused without an
+    // event and without revealing the installation's or license's status.
+    // ponytail: inside the window a replay is accepted. The signature does not cover usage, so a replay (or a captured
+    // heartbeat with its usage edited) can overwrite lastUsage, and lastIpHash with the replayer's address; P5's
+    // signed-payload contract adds usage. Add a SET NX dedupe on the signature if replays inside the window matter.
     const now = new Date();
-    const ipHash = crypto.createHash('sha256').update(request.ip || '127.0.0.1').digest('hex');
+    if (Math.abs(now.getTime() - Date.parse(timestamp)) > env.HEARTBEAT_MAX_SKEW_SECONDS * 1000) {
+      fastify.metrics.heartbeatFailure('HEARTBEAT_TIMESTAMP_INVALID');
+      return reply.status(400).send({
+        code: 'HEARTBEAT_TIMESTAMP_INVALID',
+        message: 'Heartbeat timestamp is outside the allowed clock skew.',
+      });
+    }
 
+    if (installation.status !== 'ACTIVE') {
+      await recordSignal(prisma, fastify.metrics, {
+        licenseId: installation.licenseId,
+        installationId: installation.id,
+        type: 'DEACTIVATED_INSTALLATION_USAGE',
+        severity: 'CRITICAL',
+        metadata: { installationCode: installationId, status: installation.status, via: 'heartbeat' },
+      }, { heartbeatFailure: 'DEACTIVATED_INSTALLATION_USAGE', fraud: 'DEACTIVATED_INSTALLATION_USAGE' });
+      return reply.status(400).send({
+        code: 'DEACTIVATED_INSTALLATION_USAGE',
+        message: `Installation is not active. Status: ${installation.status}`,
+      });
+    }
+
+    const unusable = licenseUnusableReason(installation.license, now, installation.license.customer.status);
+    if (unusable) {
+      fastify.metrics.heartbeatFailure(unusable.code);
+      return reply.status(400).send(unusable);
+    }
+
+    // Only the installation's current lease may report
+    const currentLease = await currentLeaseOf(prisma, installation.id);
+    if (currentLease?.leaseId !== leaseId || currentLease.sequence !== leaseSequence) {
+      fastify.metrics.heartbeatFailure('LICENSE_LEASE_INVALID');
+      return reply.status(400).send({
+        code: 'LICENSE_LEASE_INVALID',
+        message: 'Lease is not the current lease of this installation.',
+      });
+    }
+
+    // Update installation activity details. Usage is kept on the row, not as one event per heartbeat (decision D3).
+    const ipHash = crypto.createHash('sha256').update(request.ip || '127.0.0.1').digest('hex');
     await prisma.installation.update({
       where: { id: installation.id },
       data: {
         lastSeenAt: now,
         lastIpHash: ipHash,
         lastVersion: clientVersion,
-      },
-    });
-
-    // Log event
-    await prisma.licenseEvent.create({
-      data: {
-        licenseId: installation.licenseId,
-        installationId: installation.id,
-        type: 'LICENSE_HEARTBEAT',
-        severity: 'INFO',
-        metadata: {
-          leaseId,
-          leaseSequence,
-          clientVersion,
-          usage,
-        },
+        lastUsage: usage ?? Prisma.DbNull,
       },
     });
 

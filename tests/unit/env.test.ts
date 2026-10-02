@@ -98,3 +98,16 @@ describe('Production boot guard (src/config/env.ts)', () => {
     expect(bootEnv({ NODE_ENV: 'development' }).status).toBe(0);
   });
 });
+
+describe('HEARTBEAT_MAX_SKEW_SECONDS (an integer from 30 to 3600)', () => {
+  it.each(['0', '', '-300', 'Infinity', 'NaN', '1e9', '29', '3601', '300.5'])('should refuse to boot with %j', (value) => {
+    const { status, stderr } = bootEnv({ NODE_ENV: 'development', HEARTBEAT_MAX_SKEW_SECONDS: value });
+
+    expect(status).toBe(1);
+    expect(stderr).toContain('HEARTBEAT_MAX_SKEW_SECONDS');
+  });
+
+  it.each(['30', '3600'])('should boot with %s', (value) => {
+    expect(bootEnv({ NODE_ENV: 'development', HEARTBEAT_MAX_SKEW_SECONDS: value }).status).toBe(0);
+  });
+});

@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import * as crypto from 'crypto';
+import * as jose from 'jose';
 import { stubHydra, unstubHydra } from '../support/hydra-stub';
+import { waitForLockWait } from '../support/lock-wait';
 import { app } from '../../src/app';
 import { prisma } from '../../src/shared/infrastructure/database/prisma';
 import {
@@ -205,6 +207,9 @@ describe('Activations Integration Tests', () => {
       expect(dbInstallation).toBeDefined();
       expect(dbInstallation!.status).toBe('ACTIVE');
       expect(dbInstallation!.licenseId).toBe(license.id);
+      // A new installation starts the lease sequence at 0, on the row and in the lease
+      expect(dbInstallation!.lastLeaseSequence).toBe(0);
+      expect(jose.decodeJwt(body.lease).sequence).toBe(0);
 
       const dbLease = await prisma.licenseLease.findUnique({
         where: { installationId_sequence: { installationId: dbInstallation!.id, sequence: 0 } }
@@ -538,7 +543,7 @@ describe('Activations Integration Tests', () => {
     });
 
     it('should reject with LICENSE_INSTALLATION_MISMATCH if installation is associated with a different license', async () => {
-      const { key: licenseKey1, license: license1 } = await createTestLicense('ACTIVE');
+      const { license: license1 } = await createTestLicense('ACTIVE');
       const { key: licenseKey2 } = await createTestLicense('ACTIVE');
 
       // Associate installationId with license1
@@ -641,18 +646,6 @@ describe('Activations Integration Tests', () => {
         return { publicKey, privateKey, thumbprint: thumbprintOf(publicKey) };
       };
 
-      // Resolves once some statement in this database is queued behind a row/index lock
-      const waitForLockWait = async () => {
-        for (let i = 0; i < 100; i++) {
-          const [{ waiting }] = await prisma.$queryRaw<{ waiting: bigint }[]>`
-            SELECT count(*) AS waiting FROM pg_stat_activity
-            WHERE datname = current_database() AND wait_event_type = 'Lock'`;
-          if (Number(waiting) > 0) return;
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-        throw new Error('activation never queued behind the held lock');
-      };
-
       // Fetches and signs a challenge; the returned function sends the activation itself.
       const prepareActivation = async (
         licenseKey: string,
@@ -686,7 +679,14 @@ describe('Activations Integration Tests', () => {
 
       const activate = async (...args: Parameters<typeof prepareActivation>) => (await prepareActivation(...args))();
 
-      const seedInstallation = async (licenseId: string, status: 'ACTIVE' | 'DEACTIVATED' | 'SUSPICIOUS' | 'BLOCKED') => {
+      // For race and lock-wait tests: generous, so a loaded machine cannot time them out mid-request
+      const RACE_TIMEOUT = 60_000;
+
+      const seedInstallation = async (
+        licenseId: string,
+        status: 'ACTIVE' | 'DEACTIVATED' | 'SUSPICIOUS' | 'BLOCKED',
+        { lastLeaseSequence = 7, leaseExpiresAt = new Date(Date.now() + 3600 * 1000) } = {},
+      ) => {
         const installation = await prisma.installation.create({
           data: {
             installationCode: installationId,
@@ -695,6 +695,7 @@ describe('Activations Integration Tests', () => {
             publicKeyThumbprint,
             status,
             lastSeenAt: new Date(Date.now() - 3600 * 1000),
+            lastLeaseSequence,
             deactivatedAt: status === 'ACTIVE' ? null : new Date(Date.now() - 1800 * 1000),
           }
         });
@@ -705,7 +706,7 @@ describe('Activations Integration Tests', () => {
             installationId: installation.id,
             sequence: 7,
             issuedAt: new Date(Date.now() - 3600 * 1000),
-            expiresAt: new Date(Date.now() + 3600 * 1000),
+            expiresAt: leaseExpiresAt,
           }
         });
         return installation;
@@ -794,11 +795,13 @@ describe('Activations Integration Tests', () => {
         expect(after!.lastSeenAt!.getTime()).toBeGreaterThan(seeded.lastSeenAt!.getTime());
         expect(after!.lastVersion).toBe(clientVersion);
 
-        // Old lease is replaced by a fresh sequence 0 lease
+        // Old lease is replaced by a fresh lease continuing the sequence (D17)
         const leases = await prisma.licenseLease.findMany({ where: { installationId: seeded.id } });
         expect(leases).toHaveLength(1);
-        expect(leases[0].sequence).toBe(0);
+        expect(leases[0].sequence).toBe(8);
         expect(leases[0].leaseId).not.toBe('les_seeded');
+        expect(after!.lastLeaseSequence).toBe(8);
+        expect(jose.decodeJwt(JSON.parse(response.body).lease).sequence).toBe(8);
       });
 
       it('should still activate a never-seen installationId with a free slot', async () => {
@@ -997,6 +1000,185 @@ describe('Activations Integration Tests', () => {
         }
       });
 
+      it('should let exactly one of 20 concurrent submissions of one challenge proceed', async () => {
+        const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+        const send = await prepareActivation(licenseKey);
+
+        const responses = await Promise.all(Array.from({ length: 20 }, () => send()));
+
+        const outcomes = responses.map((r) => (r.statusCode === 200 ? 200 : JSON.parse(r.body).code));
+        expect(outcomes.filter((o) => o === 200)).toHaveLength(1);
+        expect(outcomes.filter((o) => o === 'LICENSE_ACTIVATION_CHALLENGE_INVALID')).toHaveLength(19);
+
+        const installations = await prisma.installation.findMany({ where: { licenseId: license.id } });
+        expect(installations.map((i) => [i.installationCode, i.lastLeaseSequence])).toEqual([[installationId, 0]]);
+        const leases = await prisma.licenseLease.findMany();
+        expect(leases.map((l) => l.sequence)).toEqual([0]);
+        expect(await prisma.licenseEvent.count({ where: { type: 'LICENSE_ACTIVATED' } })).toBe(1);
+      }, RACE_TIMEOUT);
+
+      describe('re-activation of an existing installation (D20)', () => {
+        const activatedEvent = () => prisma.licenseEvent.findFirstOrThrow({ where: { type: 'LICENSE_ACTIVATED' } });
+        const duplicateEvents = () => prisma.licenseEvent.findMany({ where: { type: 'DUPLICATE_CONCURRENT_INSTALLATION' } });
+
+        it('should record a first activation as such, with no duplicate warning', async () => {
+          const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
+
+          expect((await activate(licenseKey)).statusCode).toBe(200);
+
+          expect((await activatedEvent()).metadata).toMatchObject({ reactivation: false, previousSequence: null });
+          expect(await duplicateEvents()).toEqual([]);
+        });
+
+        it('should warn when the replaced lease has not expired: another machine may be using the installationId', async () => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+          const seeded = await seedInstallation(license.id, 'ACTIVE');
+          const replaced = await prisma.licenseLease.findUniqueOrThrow({ where: { leaseId: 'les_seeded' } });
+
+          expect((await activate(licenseKey)).statusCode).toBe(200);
+
+          expect((await activatedEvent()).metadata).toMatchObject({ reactivation: true, previousSequence: 7 });
+          const warnings = await duplicateEvents();
+          expect(warnings.map((e) => [e.severity, e.licenseId, e.installationId])).toEqual([['WARNING', license.id, seeded.id]]);
+          expect(warnings[0].metadata).toEqual({
+            installationCode: installationId,
+            previousSequence: 7,
+            replacedLeaseExpiresAt: replaced.expiresAt.toISOString(),
+          });
+        });
+
+        it('should not warn when the replaced lease has expired', async () => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+          await seedInstallation(license.id, 'ACTIVE', { leaseExpiresAt: new Date(Date.now() - 1000) });
+
+          expect((await activate(licenseKey)).statusCode).toBe(200);
+
+          expect((await activatedEvent()).metadata).toMatchObject({ reactivation: true, previousSequence: 7 });
+          expect(await duplicateEvents()).toEqual([]);
+        });
+
+        // The seeded lease is at 7: the issued sequence is past both it and the row's counter
+        it.each([
+          ['behind the lease', 2, 8],
+          ['equal to the lease', 7, 8],
+          ['ahead of the lease', 9, 10],
+        ])('should issue max(lastLeaseSequence, lease sequence) + 1 when the row is %s', async (_label, lastLeaseSequence, expected) => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+          const seeded = await seedInstallation(license.id, 'ACTIVE', { lastLeaseSequence });
+
+          const response = await activate(licenseKey);
+
+          expect(jose.decodeJwt(JSON.parse(response.body).lease).sequence).toBe(expected);
+          expect((await prisma.installation.findUniqueOrThrow({ where: { id: seeded.id } })).lastLeaseSequence).toBe(expected);
+          expect((await prisma.licenseLease.findMany()).map((l) => l.sequence)).toEqual([expected]);
+        });
+
+        it('should give 10 concurrent re-activations distinct, increasing sequences', async () => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+          const seeded = await seedInstallation(license.id, 'ACTIVE');
+          const senders = await Promise.all(Array.from({ length: 10 }, () => prepareActivation(licenseKey)));
+
+          const responses = await Promise.all(senders.map((send) => send()));
+
+          expect(responses.map((r) => r.statusCode)).toEqual(Array(10).fill(200));
+          const sequences = responses.map((r) => jose.decodeJwt(JSON.parse(r.body).lease).sequence as number);
+          expect([...sequences].sort((a, b) => a - b)).toEqual([8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+          expect((await prisma.installation.findUniqueOrThrow({ where: { id: seeded.id } })).lastLeaseSequence).toBe(17);
+          expect((await prisma.licenseLease.findMany()).map((l) => l.sequence)).toEqual([17]);
+          // Each replaced a lease issued moments before
+          expect(await prisma.licenseEvent.count({ where: { type: 'DUPLICATE_CONCURRENT_INSTALLATION' } })).toBe(10);
+        }, RACE_TIMEOUT);
+      });
+
+      it('should accept a valid surrogate pair (emoji) in clientVersion', async () => {
+        const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
+        const challengeResponse = await app.inject({
+          method: 'POST',
+          url: '/v1/activations/challenges',
+          payload: { installationId, productCode }
+        });
+        const { challengeId, nonce } = JSON.parse(challengeResponse.body);
+        const signature = crypto.sign(null, Buffer.from(`${challengeId}.${nonce}.${installationId}.${productCode}`, 'utf8'), clientPrivateKeyPem)
+          .toString('base64url');
+
+        const response = await app.inject({
+          method: 'POST',
+          url: '/v1/activations',
+          payload: { licenseKey, installationId, publicKey: clientPublicKeyPem, publicKeyThumbprint, challengeId, signature, clientVersion: '1.0.0-\u{1F600}' }
+        });
+
+        expect(response.statusCode).toBe(200);
+        expect((await prisma.installation.findUniqueOrThrow({ where: { installationCode: installationId } })).lastVersion).toBe('1.0.0-\u{1F600}');
+      });
+
+      describe('customer status', () => {
+        const nothingWritten = async () => {
+          expect(await prisma.installation.count({ where: { installationCode: 'inst_test_queued' } })).toBe(0);
+          expect(await prisma.licenseLease.count({ where: { leaseId: { not: 'les_seeded' } } })).toBe(0);
+          expect(await prisma.licenseEvent.count()).toBe(0);
+        };
+
+        it('should reject an activation for a SUSPENDED customer with LICENSE_SUSPENDED', async () => {
+          const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
+          await prisma.customer.update({ where: { id: customerId }, data: { status: 'SUSPENDED' } });
+
+          const response = await activate(licenseKey, 'inst_test_queued');
+
+          expect(response.statusCode).toBe(400);
+          expect(JSON.parse(response.body)).toEqual({ code: 'LICENSE_SUSPENDED', message: 'License has been suspended.' });
+          await nothingWritten();
+        });
+
+        it('should report a revoked license of a suspended customer as revoked', async () => {
+          const { key: licenseKey } = await createTestLicense('REVOKED', 2);
+          await prisma.customer.update({ where: { id: customerId }, data: { status: 'SUSPENDED' } });
+
+          const response = await activate(licenseKey, 'inst_test_queued');
+
+          expect(response.statusCode).toBe(400);
+          expect(JSON.parse(response.body).code).toBe('LICENSE_REVOKED');
+        });
+
+        // The suspension commits while the activation waits for the license lock: the re-check under it must see it
+        it('should reject an activation whose customer is suspended while it waits for the license lock', async () => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+          await seedInstallation(license.id, 'ACTIVE');
+
+          const { pending } = await prisma.$transaction(async (tx) => {
+            await tx.$queryRaw`SELECT id FROM "licenses" WHERE id = ${license.id} FOR UPDATE`;
+            const pending = activate(licenseKey, 'inst_test_queued');
+            await waitForLockWait();
+            await tx.customer.update({ where: { id: customerId }, data: { status: 'SUSPENDED' } });
+            return { pending };
+          });
+          const response = await pending;
+
+          expect(response.statusCode).toBe(400);
+          expect(JSON.parse(response.body).code).toBe('LICENSE_SUSPENDED');
+          await nothingWritten();
+        }, RACE_TIMEOUT);
+
+        // The suspension is still uncommitted when the activation reads the customer: without the customer row lock it
+        // would read the old ACTIVE status and go ahead
+        it('should make an activation wait for an in-flight customer suspension', async () => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+          await seedInstallation(license.id, 'ACTIVE');
+
+          const { pending } = await prisma.$transaction(async (tx) => {
+            await tx.$queryRaw`SELECT id FROM "customers" WHERE id = ${customerId} FOR UPDATE`;
+            await tx.customer.update({ where: { id: customerId }, data: { status: 'SUSPENDED' } });
+            const pending = activate(licenseKey, 'inst_test_queued');
+            await waitForLockWait();
+            return { pending };
+          });
+          const response = await pending;
+
+          expect(response.statusCode).toBe(400);
+          expect(JSON.parse(response.body).code).toBe('LICENSE_SUSPENDED');
+          await nothingWritten();
+        }, RACE_TIMEOUT);
+      });
+
       it('should reject a private key sent as the publicKey and store nothing', async () => {
         const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
 
@@ -1100,6 +1282,40 @@ describe('Activations Integration Tests', () => {
         });
         expect(activation.statusCode).toBe(400);
         expect(JSON.parse(activation.body).code).toBe('BAD_REQUEST');
+      });
+
+      // Lone surrogates: not valid Unicode, so Prisma rejects them (as a 500 echoing the query) if they get that far
+      const unstorable = ['a\u0000b', '\ud800', 'a\udc00b'];
+
+      it.each(['licenseKey', 'installationId', 'publicKey', 'publicKeyThumbprint', 'challengeId', 'signature', 'clientVersion'])(
+        'should reject an activation with a NUL character or a lone surrogate in %s and write nothing',
+        async (field) => {
+          for (const value of unstorable) {
+            const response = await app.inject({
+              method: 'POST',
+              url: '/v1/activations',
+              payload: { ...validBody(), [field]: value }
+            });
+
+            expect(response.statusCode).toBe(400);
+            expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+          }
+          expect(await prisma.installation.count()).toBe(0);
+          expect(await prisma.licenseEvent.count()).toBe(0);
+        }
+      );
+
+      it.each(['installationId', 'productCode'])('should reject a challenge with a NUL character or a lone surrogate in %s', async (field) => {
+        for (const value of unstorable) {
+          const response = await app.inject({
+            method: 'POST',
+            url: '/v1/activations/challenges',
+            payload: { installationId, productCode, [field]: value }
+          });
+
+          expect(response.statusCode).toBe(400);
+          expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+        }
       });
 
       it('should reject an oversized productCode on the challenge endpoint', async () => {

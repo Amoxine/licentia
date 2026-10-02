@@ -849,6 +849,14 @@ describe('admin input validation', () => {
     ['a limit value over INT4', '/v1/admin/licenses', () => ({ ...validLicense(), limits: [{ name: 'l', value: 2_147_483_648 }] })],
     ['a feature over 128 chars', '/v1/admin/licenses', () => ({ ...validLicense(), entitlements: [{ feature: 'f'.repeat(129), enabled: true }] })],
     ['a NUL in a feature', '/v1/admin/licenses', () => ({ ...validLicense(), entitlements: [{ feature: 'f\u0000', enabled: true }] })],
+    // A lone UTF-16 surrogate is not valid Unicode: Prisma would reject it with a 500 echoing the query
+    ['a lone surrogate in a customer code', '/v1/admin/customers', () => ({ code: 'c_\ud800', name: 'N' })],
+    ['a lone surrogate in a customer name', '/v1/admin/customers', () => ({ code: 'c_surrogate', name: 'a\udc00b' })],
+    ['a lone surrogate in a product code', '/v1/admin/products', () => ({ code: '\ud800', name: 'N' })],
+    ['a lone surrogate in a product name', '/v1/admin/products', () => ({ code: 'p_surrogate', name: '\udfff' })],
+    ['a lone surrogate in a customerId', '/v1/admin/licenses', () => ({ ...validLicense(), customerId: '\ud800' })],
+    ['a lone surrogate in a feature', '/v1/admin/licenses', () => ({ ...validLicense(), entitlements: [{ feature: 'f\ud800', enabled: true }] })],
+    ['a lone surrogate in a limit name', '/v1/admin/licenses', () => ({ ...validLicense(), limits: [{ name: '\udc00', value: 1 }] })],
     ['201 entitlements', '/v1/admin/licenses', () => ({
       ...validLicense(), entitlements: Array.from({ length: 201 }, (_, i) => ({ feature: `f${i}`, enabled: true })),
     })],
@@ -917,6 +925,25 @@ describe('admin input validation', () => {
     const response = await call('test-super-admin', 'POST', `/v1/admin/licenses/${s.license.id}/revoke`, { reason: 'a\u0000b' });
     expect(response.statusCode).toBe(400);
     expect((await prisma.license.findUniqueOrThrow({ where: { id: s.license.id } })).status).toBe('ACTIVE');
+  });
+
+  it.each([
+    ['a customer name update', 'PATCH', () => `/v1/admin/customers/${s.customer.id}`, { name: 'a\ud800' }],
+    ['a revoke reason', 'POST', () => `/v1/admin/licenses/${s.license.id}/revoke`, { reason: '\udc00' }],
+  ] as const)('rejects a lone surrogate in %s and changes nothing', async (_label, method, url, body) => {
+    const response = await call('test-super-admin', method, url(), body);
+
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+    expect((await prisma.customer.findUniqueOrThrow({ where: { id: s.customer.id } })).name).toBe(s.customer.name);
+    expect((await prisma.license.findUniqueOrThrow({ where: { id: s.license.id } })).status).toBe('ACTIVE');
+  });
+
+  it('accepts a valid surrogate pair (emoji) in a customer name', async () => {
+    const response = await call('test-admin', 'POST', '/v1/admin/customers', { code: 'c_emoji', name: 'Acme \u{1F600}' });
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body).name).toBe('Acme \u{1F600}');
   });
 });
 

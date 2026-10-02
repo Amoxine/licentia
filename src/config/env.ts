@@ -31,6 +31,7 @@ const envSchema = z.object({
   LICENSE_SIGNING_PUBLIC_KEY_PATH: quotedString.refine((val) => val.length > 0, 'LICENSE_SIGNING_PUBLIC_KEY_PATH is required'),
   LICENSE_LEASE_HOURS: quotedNumber.default(24),
   LICENSE_CHALLENGE_TTL_SECONDS: quotedNumber.default(300),
+  HEARTBEAT_MAX_SKEW_SECONDS: quotedNumber.pipe(z.number().int().min(30).max(3600)).default(300),
   LICENSE_DEFAULT_GRACE_HOURS: quotedNumber.default(72),
   LICENTIA_VERSION: quotedString.default('1.0.0'),
   HYDRA_ADMIN_URL: quotedString.optional(),
