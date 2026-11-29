@@ -8,15 +8,18 @@ import { verifyInstallationSignature } from '../../shared/infrastructure/crypto/
 import { licenseUnusableReason } from '../licenses/license-guard';
 import { currentLeaseOf, issueLease, leaseExpiry } from './lease-issuer';
 import { recordSignal } from '../../shared/signals';
-import { int, text } from '../../shared/validation';
+import { heartbeatPayload, renewalPayload } from '../../shared/signing-payloads';
+import { asciiText, int, text } from '../../shared/validation';
 
 const int4 = int(0, 2_147_483_647);
 
 const renewalChallengeSchema = z.object({
-  installationId: text(128),
-  leaseId: text(128),
+  installationId: asciiText(128),
+  leaseId: asciiText(128),
 });
 
+// Strict: usage is signed in its canonical form, which only has these keys; an unknown key is a client bug, not
+// something to drop silently (the client signed it, the server would not).
 const usageSchema = z.object({
   tenants: int4.optional(),
   users: int4.optional(),
@@ -24,23 +27,23 @@ const usageSchema = z.object({
   drivers: int4.optional(),
   students: int4.optional(),
   mobileDevices: int4.optional(),
-}).optional();
+}).strict().optional();
 
 const renewSchema = z.object({
-  installationId: text(128),
-  currentLeaseId: text(128),
+  installationId: asciiText(128),
+  currentLeaseId: asciiText(128),
   currentLeaseSequence: int4,
-  challengeId: text(256),
+  challengeId: asciiText(256),
   signature: text(1024),
-  clientVersion: text(64),
+  clientVersion: asciiText(64),
   usage: usageSchema,
 });
 
 const heartbeatSchema = z.object({
-  installationId: text(128),
-  leaseId: text(128),
+  installationId: asciiText(128),
+  leaseId: asciiText(128),
   leaseSequence: int4,
-  clientVersion: text(64),
+  clientVersion: asciiText(64),
   usage: usageSchema,
   timestamp: z.string().max(35).datetime(),
   signature: text(1024),
@@ -197,6 +200,7 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     await fastify.redis.set(
       `challenge:${challengeId}`,
       JSON.stringify({
+        purpose: 'renew',
         installationId,
         leaseId,
         nonce,
@@ -254,8 +258,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     const challenge = JSON.parse(challengeDataStr);
 
-    // Verify challenge matches the requested parameters
-    if (challenge.installationId !== installationId || challenge.leaseId !== currentLeaseId) {
+    // Verify challenge matches the requested parameters (an activation challenge is consumed but never renews)
+    if (challenge.purpose !== 'renew' || challenge.installationId !== installationId || challenge.leaseId !== currentLeaseId) {
       fastify.metrics.renewalFailure('LICENSE_ACTIVATION_CHALLENGE_INVALID');
       return reply.status(400).send({
         code: 'LICENSE_ACTIVATION_CHALLENGE_INVALID',
@@ -288,8 +292,16 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     // Verify signature. Anyone can obtain an unsigned challenge, so until the signature verifies the caller is anonymous:
     // a failure is counted, never recorded as an event (decision D19, as for heartbeats).
-    const challengePayload = `${challengeId}.${challenge.nonce}.${installationId}.${currentLeaseId}.${currentLeaseSequence}.${clientVersion}`;
-    const isValidSignature = verifyInstallationSignature(challengePayload, signature, installation.publicKey);
+    const signedPayload = renewalPayload({
+      challengeId,
+      nonce: challenge.nonce,
+      installationId,
+      currentLeaseId,
+      currentLeaseSequence,
+      clientVersion,
+      usage,
+    });
+    const isValidSignature = verifyInstallationSignature(signedPayload, signature, installation.publicKey);
     if (!isValidSignature) {
       fastify.metrics.renewalFailure('INVALID_INSTALLATION_SIGNATURE');
       fastify.metrics.recordFraud('INVALID_INSTALLATION_SIGNATURE', 'CRITICAL');
@@ -353,8 +365,9 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     const newLeaseId = `les_${crypto.randomBytes(16).toString('hex')}`;
 
     // DB updates in transaction with row locking
+    let lockedTerms: { validUntil: Date; offlineGraceHours: number };
     try {
-      await prisma.$transaction(async (tx) => {
+      lockedTerms = await prisma.$transaction(async (tx) => {
         await tx.$queryRawUnsafe(`SELECT id FROM "licenses" WHERE id = $1 FOR UPDATE`, license.id);
         // Then the customer row, as in activation (order: license → customer → installation)
         const [customer] = await tx.$queryRaw<{ status: CustomerStatus }[]>`
@@ -365,7 +378,7 @@ export async function leasesRoutes(fastify: FastifyInstance) {
         // only its activity columns (lastSeenAt, lastIpHash, lastVersion, lastUsage), which nothing here reads.
         const lockedLicense = await tx.license.findUniqueOrThrow({
           where: { id: license.id },
-          select: { status: true, validFrom: true, validUntil: true },
+          select: { status: true, validFrom: true, validUntil: true, offlineGraceHours: true },
         });
         const lockedInstallation = await tx.installation.findUniqueOrThrow({
           where: { id: installation.id },
@@ -399,7 +412,7 @@ export async function leasesRoutes(fastify: FastifyInstance) {
             installationId: installation.id,
             sequence: nextSequence,
             issuedAt: now,
-            expiresAt: leaseExpiry(now),
+            expiresAt: leaseExpiry(now, lockedLicense.validUntil),
           },
         });
 
@@ -419,6 +432,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
             },
           },
         });
+
+        return lockedLicense;
       });
     } catch (err) {
       // Rolled back: the refusal's event is written outside the transaction
@@ -426,7 +441,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
       throw err;
     }
 
-    const issued = await issueLease(license, {
+    // The lease terms an admin can change (validUntil, offlineGraceHours) as read under the lock
+    const issued = await issueLease({ ...license, ...lockedTerms }, {
       leaseId: newLeaseId,
       installationId,
       thumbprint: installation.publicKeyThumbprint,
@@ -483,8 +499,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     }
 
     // Verify signature. Until it verifies the caller is anonymous, so a failure is counted, never recorded as an event.
-    const heartbeatPayload = `${installationId}.${leaseId}.${leaseSequence}.${clientVersion}.${timestamp}`;
-    const isValidSignature = verifyInstallationSignature(heartbeatPayload, signature, installation.publicKey);
+    const signedPayload = heartbeatPayload({ installationId, leaseId, leaseSequence, clientVersion, timestamp, usage });
+    const isValidSignature = verifyInstallationSignature(signedPayload, signature, installation.publicKey);
     if (!isValidSignature) {
       fastify.metrics.heartbeatFailure('INVALID_INSTALLATION_SIGNATURE');
       fastify.metrics.recordFraud('INVALID_HEARTBEAT_SIGNATURE', 'CRITICAL');
@@ -496,9 +512,9 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     // Right after the signature, before any status check: a captured heartbeat replayed later is refused without an
     // event and without revealing the installation's or license's status.
-    // ponytail: inside the window a replay is accepted. The signature does not cover usage, so a replay (or a captured
-    // heartbeat with its usage edited) can overwrite lastUsage, and lastIpHash with the replayer's address; P5's
-    // signed-payload contract adds usage. Add a SET NX dedupe on the signature if replays inside the window matter.
+    // ponytail: inside the window a replay is accepted. The signature covers usage, so a replay can only rewrite
+    // lastUsage with the same values (and lastIpHash with the replayer's address). Add a SET NX dedupe on the signature
+    // if replays inside the window matter.
     const now = new Date();
     if (Math.abs(now.getTime() - Date.parse(timestamp)) > env.HEARTBEAT_MAX_SKEW_SECONDS * 1000) {
       fastify.metrics.heartbeatFailure('HEARTBEAT_TIMESTAMP_INVALID');

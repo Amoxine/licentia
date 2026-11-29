@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '../../shared/infrastructure/database/prisma';
 import { env } from '../../config/env';
 import { recordSignal } from '../../shared/signals';
-import { int, text } from '../../shared/validation';
+import { asciiText, int, text } from '../../shared/validation';
 import { Permission, permissionsFor } from './permissions';
 import {
   generateLicenseKey,
@@ -212,7 +212,7 @@ type AdminEvent = {
 };
 
 const activationLimit = int(1, 100_000);
-const offlineGraceHours = int(0, 8760); // a year
+const offlineGraceHours = int(0, 720); // 30 days
 
 const createCustomerSchema = z.object({
   code: text(64),
@@ -225,7 +225,7 @@ const updateCustomerSchema = z.object({
 });
 
 const createProductSchema = z.object({
-  code: text(64),
+  code: asciiText(64), // signed by installations as productCode, so printable ASCII like on the activation API
   name: text(200),
 });
 
@@ -236,7 +236,7 @@ const createLicenseSchema = z.object({
   validUntil: isoDateTime,
   edition: z.enum(['STARTER', 'PROFESSIONAL', 'ENTERPRISE']),
   activationLimit,
-  offlineGraceHours: offlineGraceHours.default(72),
+  offlineGraceHours: offlineGraceHours.default(env.LICENSE_DEFAULT_GRACE_HOURS),
   // Duplicates would otherwise hit the @@unique([licenseId, feature|name]) constraints.
   entitlements: z.array(z.object({
     feature: text(128),

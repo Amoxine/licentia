@@ -732,6 +732,24 @@ The private key signs leases.
 
 The public key is distributed to customer `qbus-server` deployments.
 
+The service loads both files (`LICENSE_SIGNING_PRIVATE_KEY_PATH`, `LICENSE_SIGNING_PUBLIC_KEY_PATH`) at boot and refuses to start when either is missing or unreadable (the error names the path and the OS error, e.g. `EACCES` when the container user cannot read the private key), is not an Ed25519 key, or when the public key is not the one derived from the private key.
+
+Every lease names its signing key in the JWT header: `kid` is the first 16 hex characters of the SHA-256 of the authority public key's SPKI DER encoding. A verifier picks, among the authority public keys it has pinned locally, the one whose `kid` matches (§12, Verifying a lease).
+
+## Emergency key rotation (minimum, today)
+
+There is one signing key at a time, no JWKS endpoint, and the `kid` is not logged at boot. Rotating the authority key (compromise, or planned):
+
+1. Generate the new key K2 at a new path: `scripts/generate-signing-keys.sh` refuses to overwrite an existing key. Its `kid` is `openssl pkey -pubin -in license-public-key.pem -outform DER | sha256sum | cut -c1-16`.
+2. Order the switch and the client release:
+   - Compromise: switch the service to K2 first (step 3). Clients that trust only K1 then see an unknown `kid` on a freshly received lease, which §12 treats as a temporary failure: they keep their current lease and run on grace. Then ship a `qbus-server` release that trusts K2 only (K1 dropped).
+   - Planned: ship a release that trusts K1 and K2, switch the service to K2 once it has landed, and drop K1 in a later release.
+3. Point `LICENSE_SIGNING_PRIVATE_KEY_PATH` and `LICENSE_SIGNING_PUBLIC_KEY_PATH` at K2 on every replica and restart them all: the key is loaded once at boot and cached until restart.
+4. Check that a freshly issued lease's header carries K2's `kid`.
+5. Destroy K1, including every GPG backup made with `scripts/backup.sh --include-secrets`.
+
+Leases signed with K1 stay valid until their `exp`; the service cannot cancel a lease, forged or not, once it is issued. Clients that dropped K1 reject them at once. To shorten that window, lower `LICENSE_LEASE_HOURS` for a while, keeping `LICENSE_RENEWAL_INTERVAL_MINUTES` below `LICENSE_LEASE_HOURS` × 60 or the service refuses to boot. A client whose stored lease has an unknown `kid` at startup should try one renewal before treating itself as `BLOCKED`.
+
 ## Installation keys
 
 Each customer `qbus-server` generates:
@@ -840,18 +858,41 @@ Response:
 }
 ```
 
+A challenge is single-use and bound to its purpose: an activation challenge is accepted only by `POST /v1/activations`, a renewal challenge (§13) only by `POST /v1/leases/renew`. Presented anywhere else it is consumed and refused with `LICENSE_ACTIVATION_CHALLENGE_INVALID`.
+
 ## Step 3 — Sign challenge
 
-`qbus-server` signs:
+`qbus-server` signs, with the installation private key, the UTF-8 bytes of these fields joined by a single `\n` (LF), with no trailing newline. The `signature` sent is the base64url encoding (no padding) of the raw 64-byte Ed25519 signature:
 
 ```text
-challengeId
-nonce
-installationId
-productCode
+licentia.v1.activate
+{challengeId}
+{nonce}
+{installationId}
+{productCode}
+{publicKeyThumbprint}
+{clientVersion}
 ```
 
-using the installation private key.
+- The first line is the domain tag. Each signed message has its own (`licentia.v1.activate`, `licentia.v1.renew`, `licentia.v1.heartbeat`), so a signature made for one never verifies as another.
+- `challengeId` and `nonce` come from the challenge response, `productCode` from the challenge request; `installationId`, `publicKeyThumbprint` and `clientVersion` are the values sent in the activation request.
+- `publicKeyThumbprint` is `sha256:` followed by the lowercase hex SHA-256 of the installation public key's SPKI DER encoding. The service recomputes it and requires an exact string match (any other case or format is `BAD_REQUEST`). It also refuses small-order Ed25519 public keys, in any encoding.
+- Every field that enters a signed string is printable ASCII (0x20–0x7E). The service answers 400 `BAD_REQUEST` to any other character (newline, control character, non-ASCII) in `installationId`, `productCode`, `challengeId`, `leaseId`, `currentLeaseId`, `publicKeyThumbprint` or `clientVersion`, so the join is unambiguous.
+- The client MUST sign exactly this string. The earlier dot-joined format (`challengeId.nonce.installationId.productCode`) is refused.
+
+The signature does not cover `licenseKey` (accepted risk; revisit if a second authority or issuer is added). Whoever could swap the key in transit already sees it, and it is a bearer secret. What the signature binds is the installation key (through the thumbprint), the single-use challenge, the product and the client version.
+
+Example (the fixed inputs of `tests/contract/signing-payloads.test.ts`, which checks this document quotes the strings the service verifies):
+
+```text
+licentia.v1.activate
+chl_5f0c9a3e7b2d4c6a8e1f3b5d7a9c0e2f_1784196300000
+yJ2b1Zx0Qe7vT4kS9mW3pL8rN6uA5cH1dF0gE2iK7oM
+inst_01K1ABCDXYZ
+qbus-platform
+sha256:06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9
+2.8.0
+```
 
 ## Step 4 — Activate
 
@@ -869,7 +910,7 @@ Request:
   "publicKeyThumbprint": "sha256:9f1c...",
   "challengeId": "chl_01K...",
   "signature": "base64url-signature",
-  "qbusVersion": "2.8.0"
+  "clientVersion": "2.8.0"
 }
 ```
 
@@ -917,9 +958,15 @@ The response contains:
 
 # 12. Lease format
 
-Use a signed JWT or PASETO public token.
+The lease is a JWT signed with the authority key (EdDSA, Ed25519).
 
-JWT with EdDSA is acceptable when implemented correctly.
+Header:
+
+```json
+{ "alg": "EdDSA", "kid": "3f9a1c0e7b5d2a48" }
+```
+
+`kid` identifies the authority key (§9).
 
 Example claims:
 
@@ -927,15 +974,15 @@ Example claims:
 {
   "iss": "https://license.qbus.example",
   "aud": "qbus-server",
-  "sub": "lic_01K...",
-  "jti": "lease_01K...",
+  "sub": "cmg1qz4hx0001ab12cd34ef56",
+  "jti": "les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b",
 
-  "customerId": "cus_01K...",
+  "customerId": "ACME-TRANSPORT",
   "productCode": "qbus-platform",
   "edition": "ENTERPRISE",
 
-  "installationId": "inst_01K...",
-  "installationKeyThumbprint": "sha256:9f1c...",
+  "installationId": "inst_01K1ABCDXYZ",
+  "installationKeyThumbprint": "sha256:06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9",
 
   "entitlements": {
     "fleet.management": true,
@@ -956,6 +1003,8 @@ Example claims:
     "max_mobile_devices": 800
   },
 
+  "offlineGraceHours": 72,
+
   "sequence": 42,
   "iat": 1784196000,
   "nbf": 1784196000,
@@ -963,13 +1012,48 @@ Example claims:
 }
 ```
 
-Recommended defaults:
+Claims:
+
+- `sub` is the license's (opaque) id.
+- `jti` is the lease id, `les_` followed by 32 lowercase hex characters. It is the `leaseId` / `currentLeaseId` of heartbeat and renewal requests.
+- `sequence` is the lease sequence, the `leaseSequence` / `currentLeaseSequence` of those requests.
+- `customerId` carries the customer's code (as set by the vendor), not an internal id.
+- `installationKeyThumbprint` is the thumbprint of §11.
+
+Rules (all times are whole seconds from one clock reading):
+
+- `iat` is the issue time; `nbf` equals `iat`.
+- `exp` = min(`iat` + `LICENSE_LEASE_HOURS` × 3600, the license's `validUntil` truncated to whole seconds): a lease never outlives its license. The response's `leaseExpiresAt` and the stored lease row carry the same instant.
+- A license with less than 60 seconds left is refused as `LICENSE_EXPIRED`; no lease is issued.
+- `nextRefreshAt` (response) = min(`iat` + `LICENSE_RENEWAL_INTERVAL_MINUTES`, `exp` − ⌈(`exp` − `iat`) / 10⌉), never before `iat`: renew after the interval, or earlier while a tenth of the lease is left.
+- `offlineGraceHours` = min(the license's offline grace, the whole hours from `exp` to `validUntil`), so `exp` + grace never passes `validUntil`. It and `validUntil` are read under the license row lock at issue time, so an admin change committed while the request waited is what the lease carries.
+
+## Verifying a lease (qbus-server)
+
+- Accept `alg` `EdDSA` only.
+- Pick the key by `kid` among the authority public keys pinned locally (shipped with the release or configured by path); never fetch keys from the network. A missing or unknown `kid` on a lease just received from the service: keep the current lease, alert "authority key not trusted", and treat the response as a temporary failure (never `BLOCKED`). On a stored lease (for example at startup), the lease is invalid: try one renewal before treating the installation as `BLOCKED` (the authority key may have been rotated, §9).
+- `iss` must equal the configured issuer exactly; `aud` must contain the configured audience.
+- Require every claim listed above with its type (strings, booleans in `entitlements`, integers in `limits`, `offlineGraceHours`, `sequence`, `iat`, `nbf`, `exp`); ignore claims you do not know. `installationId` and `installationKeyThumbprint` must match the local identity.
+- Clocks: verify with a clock tolerance of at least `HEARTBEAT_MAX_SKEW_SECONDS` (300 s). Most JWT libraries, `jose`'s `jwtVerify` included, enforce `nbf` and `exp` whenever they are present, so a verifier without tolerance rejects a lease issued by a server whose clock runs slightly ahead. A freshly received lease that fails `nbf`, `iat` or `exp` means the local clock is wrong: alert and fix NTP. It is never "signature invalid" and never `BLOCKED`.
+- Renewal timing: renew at min(`nextRefreshAt`, `exp` − 10% of the lease), with a small random jitter so a fleet does not renew in step.
+- Persist a lease-sequence high-water mark per `installationId` and accept only a lease with a strictly higher `sequence` (it continues across re-activation).
+- Persist a time high-water mark, max(local time, `iat` of the newest lease), to detect the local clock being rolled back.
+- Treat an unknown error code as a temporary failure and alert. Refusal bodies are not signed: act on an explicit code only when it came over verified TLS from the pinned authority host, with no redirect to another host.
+
+## Offline grace
+
+- Grace deadline = the last lease's `exp` + `offlineGraceHours` × 3600. The signed claim is authoritative: a local setting (`QBUS_LICENSE_GRACE_HOURS`) may only shorten it.
+- Grace starts only after a temporary failure (§15, §32). An explicit refusal code never grants grace.
+- The claim is already clamped so `exp` + grace never passes the license's `validUntil`.
+- Revocation delay: an installation that reaches the service sees a revocation or suspension at its next renewal or heartbeat (at most `LICENSE_RENEWAL_INTERVAL_MINUTES`). One cut off from the service keeps working for up to the lease lifetime plus the grace (24 + 72 h by default; at most 168 + 720 h).
+
+Defaults:
 
 ```text
-Lease lifetime: 24 hours
-Renewal interval: 30 minutes
+Lease lifetime: 24 hours (LICENSE_LEASE_HOURS, 1-168)
+Renewal interval: 30 minutes (LICENSE_RENEWAL_INTERVAL_MINUTES, 1-1440, shorter than the lease lifetime)
 Request timeout: 10 seconds
-Offline grace: 72 hours
+Offline grace: 72 hours (per license, 0-720; LICENSE_DEFAULT_GRACE_HOURS for a license created without one)
 ```
 
 ---
@@ -987,7 +1071,7 @@ Request:
 ```json
 {
   "installationId": "inst_01K...",
-  "leaseId": "lease_01K..."
+  "leaseId": "les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b"
 }
 ```
 
@@ -1003,15 +1087,62 @@ Response:
 
 ## Step 2 — Sign challenge
 
-Sign:
+Sign, as in §11 (fields joined by `\n`, no trailing newline, printable ASCII):
 
 ```text
-challengeId
-nonce
-installationId
-currentLeaseId
-currentLeaseSequence
-qbusVersion
+licentia.v1.renew
+{challengeId}
+{nonce}
+{installationId}
+{currentLeaseId}
+{currentLeaseSequence}
+{clientVersion}
+{usage}
+```
+
+- `currentLeaseSequence` is a plain base-10 integer.
+- `usage` has at most six keys, `tenants`, `users`, `vehicles`, `drivers`, `students` and `mobileDevices`, each an integer from 0 to 2147483647 (2^31 − 1). Any other key is refused with `BAD_REQUEST`.
+- `{usage}` is the canonical encoding of the `usage` object sent in the request: only the counts present, in the fixed order `tenants`, `users`, `vehicles`, `drivers`, `students`, `mobileDevices`, each as `name:value`, joined by `,`. It is empty when `usage` is absent or has no counts (the string then ends with the `\n` before the empty field). A count reported as `0` is present (`drivers:0`); an absent count is not.
+- The usage reported is the usage signed: the service refuses a renewal whose `usage` differs from the signed one with `INVALID_INSTALLATION_SIGNATURE`.
+- The challenge must be a renewal challenge (§11, Step 2).
+
+Examples (fixed inputs of `tests/contract/signing-payloads.test.ts`), with every count:
+
+```text
+licentia.v1.renew
+chl_8d2e4f6a0b1c3d5e7f9a1b3c5d7e9f0a
+Rk3pX8vQ2mL7nT5wY1zA9cE4gH6jU0sD3fB8kM2nQ5r
+inst_01K1ABCDXYZ
+les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b
+42
+2.8.0
+tenants:3,users:219,vehicles:84,drivers:90,students:6230,mobileDevices:410
+```
+
+with `usage: { "users": 219, "tenants": 3 }`:
+
+```text
+licentia.v1.renew
+chl_8d2e4f6a0b1c3d5e7f9a1b3c5d7e9f0a
+Rk3pX8vQ2mL7nT5wY1zA9cE4gH6jU0sD3fB8kM2nQ5r
+inst_01K1ABCDXYZ
+les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b
+42
+2.8.0
+tenants:3,users:219
+```
+
+and without `usage` (the last line is empty):
+
+```text
+licentia.v1.renew
+chl_8d2e4f6a0b1c3d5e7f9a1b3c5d7e9f0a
+Rk3pX8vQ2mL7nT5wY1zA9cE4gH6jU0sD3fB8kM2nQ5r
+inst_01K1ABCDXYZ
+les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b
+42
+2.8.0
+
 ```
 
 ## Step 3 — Renew
@@ -1025,11 +1156,11 @@ Request:
 ```json
 {
   "installationId": "inst_01K...",
-  "currentLeaseId": "lease_01K...",
+  "currentLeaseId": "les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b",
   "currentLeaseSequence": 42,
   "challengeId": "chl_01K...",
   "signature": "base64url-signature",
-  "qbusVersion": "2.8.0",
+  "clientVersion": "2.8.0",
   "usage": {
     "tenants": 3,
     "users": 219,
@@ -1099,9 +1230,9 @@ Behavior:
 
 Conditions:
 
-- License service is temporarily unreachable
+- The last renewal or heartbeat failed temporarily (never after an explicit refusal code, §32)
 - A previously valid lease exists
-- Offline grace deadline has not passed
+- The grace deadline (the lease's `exp` + its signed `offlineGraceHours`, §12) has not passed
 
 Behavior:
 
@@ -1581,21 +1712,22 @@ REDIS_URL=redis://redis:6379
 
 LICENSE_ISSUER=https://license.qbus.example
 LICENSE_AUDIENCE=qbus-server
-LICENSE_PRODUCT_CODE=qbus-platform
 
 LICENSE_SIGNING_PRIVATE_KEY_PATH=/run/secrets/license-private-key.pem
 LICENSE_SIGNING_PUBLIC_KEY_PATH=/run/secrets/license-public-key.pem
 
+# Lease lifetime (integer, 1-168) and renewal interval (integer minutes, 1-1440, shorter than the lifetime; sets
+# nextRefreshAt). The service refuses to boot with values outside these bounds.
 LICENSE_LEASE_HOURS=24
+LICENSE_RENEWAL_INTERVAL_MINUTES=30
 LICENSE_CHALLENGE_TTL_SECONDS=300
+# offlineGraceHours of a license created without one (integer, 0-720)
 LICENSE_DEFAULT_GRACE_HOURS=72
-
-LICENSE_MAX_ACTIVATION_ATTEMPTS_PER_HOUR=10
-LICENSE_MAX_RENEWAL_ATTEMPTS_PER_MINUTE=10
+# Heartbeat timestamps further than this from server time are refused (integer seconds, 30-3600)
+HEARTBEAT_MAX_SKEW_SECONDS=300
 
 # Hydra ADMIN API root (admin port, no path); the service calls ${HYDRA_ADMIN_URL}/admin/oauth2/introspect
 HYDRA_ADMIN_URL=http://hydra:4445
-HYDRA_PUBLIC_URL=https://auth.qbus.example
 HYDRA_AUDIENCE=qbus-license-admin
 
 LOG_LEVEL=info
@@ -1611,13 +1743,14 @@ QBUS_LICENSE_PRODUCT=qbus-platform
 QBUS_LICENSE_INSTALLATION_DIR=/var/lib/qbus/license
 QBUS_LICENSE_REFRESH_INTERVAL_MINUTES=30
 QBUS_LICENSE_REQUEST_TIMEOUT_MS=10000
+# May only shorten the lease's signed offlineGraceHours (§12)
 QBUS_LICENSE_GRACE_HOURS=72
 
 QBUS_LICENSE_AUTHORITY_PUBLIC_KEY_PATH=/run/secrets/license-public-key.pem
 QBUS_LICENSE_ALLOW_ACTIVE_TRIP_COMPLETION=true
 ```
 
-The license key should be used only during activation.
+The license key is needed for activation and for recovery: after `LICENSE_LEASE_INVALID` or `LEASE_SEQUENCE_ROLLBACK` the client re-activates once with it (§32). Keep it in `QBUS_LICENSE_INSTALLATION_DIR` as a mode 0600 file, next to the installation key.
 
 After activation, remove it from long-lived environment configuration.
 
@@ -1641,7 +1774,6 @@ services:
 
       LICENSE_ISSUER: https://license.qbus.example
       LICENSE_AUDIENCE: qbus-server
-      LICENSE_PRODUCT_CODE: qbus-platform
 
       LICENSE_SIGNING_PRIVATE_KEY_PATH: /run/secrets/license-private-key.pem
       LICENSE_SIGNING_PUBLIC_KEY_PATH: /run/secrets/license-public-key.pem
@@ -1768,9 +1900,9 @@ Example:
 ```json
 {
   "installationId": "inst_01K...",
-  "leaseId": "lease_01K...",
+  "leaseId": "les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b",
   "leaseSequence": 42,
-  "qbusVersion": "2.8.0",
+  "clientVersion": "2.8.0",
 
   "usage": {
     "tenants": 3,
@@ -1784,6 +1916,46 @@ Example:
   "timestamp": "2026-07-16T10:30:00Z",
   "signature": "base64url-installation-signature"
 }
+```
+
+The signature covers, as in §11 (fields joined by `\n`, no trailing newline, printable ASCII):
+
+```text
+licentia.v1.heartbeat
+{installationId}
+{leaseId}
+{leaseSequence}
+{clientVersion}
+{timestamp}
+{usage}
+```
+
+`{timestamp}` is the request's `timestamp` exactly as sent: ISO 8601 in UTC with a `Z` suffix (`2026-07-16T10:30:00Z`, optionally with fractional seconds), at most 35 characters, within `HEARTBEAT_MAX_SKEW_SECONDS` of server time. An offset such as `+00:00`, a date alone or any other format is `BAD_REQUEST`. `{usage}` is the canonical usage encoding of §13, with the same six keys and bounds. The heartbeat must name the installation's current lease.
+
+A renewal replaces the current lease, so a heartbeat sent while a renewal is in flight can name the lease just replaced and get `LICENSE_LEASE_INVALID`. The client must serialise renewals and heartbeats, and before acting on `LICENSE_LEASE_INVALID` check whether it now holds a newer lease.
+
+Examples (fixed inputs of `tests/contract/signing-payloads.test.ts`), with the usage above:
+
+```text
+licentia.v1.heartbeat
+inst_01K1ABCDXYZ
+les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b
+42
+2.8.0
+2026-07-16T10:30:00Z
+tenants:3,users:219,vehicles:84,drivers:90,students:6230,mobileDevices:410
+```
+
+and without `usage` (the last line is empty):
+
+```text
+licentia.v1.heartbeat
+inst_01K1ABCDXYZ
+les_3a5c7e9b1d2f4a6c8e0b2d4f6a8c0e1b
+42
+2.8.0
+2026-07-16T10:30:00Z
+
 ```
 
 Do not send customer business data.
@@ -1947,29 +2119,71 @@ Do not embed:
 
 # 32. Stable error codes
 
-`qbus-license-service` and `qbus-server` should use stable error codes.
+Every refusal from the service is a JSON body `{ "code": "...", "message": "..." }` (validation errors add `errors`). The message is for humans and may change; the `code` is the contract. Refusals on the installation APIs are HTTP 400 whatever the reason, so `qbus-server` MUST classify a response by its `code`, never by its status: treating every non-2xx as temporary keeps a revoked installation in `READ_ONLY` forever instead of `BLOCKED` (§15).
+
+`tests/unit/error-codes.test.ts` fails when the code can emit a code this section does not list.
+
+## Installation APIs
+
+Handling: **explicit** = license failure, go `BLOCKED`, no offline grace (§15); **recoverable** = act as described, without changing the license state unless it says so; **temporary** = communication failure, `ACTIVE → GRACE → READ_ONLY` (§15); **client bug** = alert, do not retry the same request, do not change the license state.
+
+| Code | HTTP | Meaning | Handling |
+|---|---|---|---|
+| `LICENSE_KEY_INVALID` | 400 | License key unknown, or issued for another product. | explicit |
+| `LICENSE_REVOKED` | 400 | The license is revoked (takes precedence over suspended). | explicit |
+| `LICENSE_SUSPENDED` | 400 | The license, or its customer, is suspended. | explicit |
+| `LICENSE_EXPIRED` | 400 | The license is expired, or outside `validFrom`..`validUntil`, or with less than 60 s left (§12). | explicit |
+| `LICENSE_ACTIVATION_LIMIT_REACHED` | 400 | No free activation slot (only DEACTIVATED installations free one). | explicit |
+| `LICENSE_ACTIVATION_SIGNATURE_INVALID` | 400 | The activation signature does not verify over the activation string (§11). | explicit |
+| `LICENSE_INSTALLATION_MISMATCH` | 400 | The installation ID is registered under another license. | explicit |
+| `LICENSE_INSTALLATION_KEY_MISMATCH` | 400 | The installation ID is registered with another public key (a key change needs an admin deactivation and a new installation ID). | explicit |
+| `DEACTIVATED_INSTALLATION_USAGE` | 400 | The installation is DEACTIVATED, BLOCKED or SUSPICIOUS. | explicit |
+| `UNKNOWN_INSTALLATION` | 400 | The installation ID is not registered. | explicit |
+| `INVALID_INSTALLATION_SIGNATURE` | 400 | A renewal or heartbeat signature does not verify over its string (§13, §27), including when the reported usage differs from the signed usage. | explicit |
+| `LICENSE_LEASE_INVALID` | 400 | The lease named is unknown or is not the installation's current lease. | recoverable: re-activate once with the stored license key; if that fails, apply its code |
+| `LEASE_INSTALLATION_MISMATCH` | 400 | Renewal challenge: the lease named belongs to another installation. | recoverable: as `LICENSE_LEASE_INVALID` |
+| `LEASE_SEQUENCE_ROLLBACK` | 400 | Renewal: the lease or sequence presented is not the current one (an older lease, or another renewal replaced it). | recoverable: re-activate once (the sequence continues), then `BLOCKED` and alert as a possible clone |
+| `LICENSE_LIMIT_EXCEEDED` | 400 | Renewal: a reported usage count is above the license limit. | recoverable: no new lease, the current one lapses at `exp`; enforce the limit locally and alert |
+| `HEARTBEAT_TIMESTAMP_INVALID` | 400 | Heartbeat timestamp further than `HEARTBEAT_MAX_SKEW_SECONDS` from server time. | recoverable: fix the clock (NTP) and alert; no license state change |
+| `LICENSE_ACTIVATION_CHALLENGE_INVALID` | 400 | Challenge unknown, already used, issued for another purpose (activation vs renewal), installation or lease, or (renewal) expired. | recoverable: request a new challenge, bounded retries |
+| `LICENSE_ACTIVATION_CHALLENGE_EXPIRED` | 400 | Activation challenge past its TTL. | recoverable: request a new challenge |
+| `BAD_REQUEST` | 400 | Malformed request: missing or out-of-bounds field, a character outside printable ASCII in a signed field, an invalid public key or thumbprint. | client bug |
+| `FST_ERR_*` | 4xx | Rejected by the HTTP framework before the handler (malformed JSON, unsupported content type, body too large). | client bug |
+| `RATE_LIMIT_EXCEEDED` | 429 | Too many requests from this client. | temporary: back off |
+| `LICENSE_AUTHORITY_UNAVAILABLE` | 503 | Reserved for when the service cannot reach its database or Redis; not emitted yet (those failures are a 500 today). | temporary |
+| any other 5xx | 5xx | Unexpected server failure. Until the public error handler is hardened, a 5xx body may carry an internal message. | temporary |
+
+Only the explicit codes may move an installation to `BLOCKED`. A failed heartbeat changes the license state only through those codes. Before acting on `LICENSE_LEASE_INVALID` after a heartbeat, check for a newer lease from a renewal in flight (§27).
+
+A signature failure (`INVALID_INSTALLATION_SIGNATURE`) caused by the client and the service canonicalising `usage` differently is the one case where a whole fleet could go `BLOCKED` at once. Strict usage validation (an unknown key or a non-integer is `BAD_REQUEST`, §13) removes the known cause; a client must still only ever send the six keys it signs.
+
+## Vendor administration APIs
+
+| Code | HTTP | Meaning |
+|---|---|---|
+| `UNAUTHORIZED` | 401 | Bearer token missing, inactive, not an access token, or (when `HYDRA_AUDIENCE` is set) not issued for it. |
+| `FORBIDDEN` | 403 | The token's role lacks the route's permission (§23), or the token has no subject. |
+| `ADMIN_AUTH_NOT_CONFIGURED` | 503 | `HYDRA_ADMIN_URL` is not set: every admin request is refused. |
+| `BAD_REQUEST` | 400 | Invalid body, query or path parameter (e.g. `validUntil` not after `validFrom`, unknown customer). |
+| `NOT_FOUND` | 404 | The customer, product, license or installation does not exist. |
+| `CONFLICT` | 409 | A customer or product with this code already exists. |
+| `INVALID_STATE_TRANSITION` | 409 | The action is not allowed from the current status (e.g. resuming a revoked license). |
+| `ACTIVATION_LIMIT_BELOW_ACTIVE` | 409 | `activationLimit` lower than the installations holding a slot. |
+| `LICENSE_ACTIVATION_LIMIT_REACHED` | 409 | Re-activating a DEACTIVATED installation with no free slot. |
+| `INTERNAL_SERVER_ERROR` | 500 | Unexpected failure, including a failed token introspection. |
+
+## qbus-server's own codes
+
+Returned by `qbus-server` to its own clients (§18–§21, §30–§31), never by this service:
 
 ```text
-LICENSE_KEY_INVALID
-LICENSE_EXPIRED
-LICENSE_SUSPENDED
-LICENSE_REVOKED
-LICENSE_ACTIVATION_LIMIT_REACHED
-LICENSE_ACTIVATION_CHALLENGE_INVALID
-LICENSE_ACTIVATION_CHALLENGE_EXPIRED
-LICENSE_ACTIVATION_SIGNATURE_INVALID
-LICENSE_INSTALLATION_UNKNOWN
-LICENSE_INSTALLATION_DISABLED
-LICENSE_INSTALLATION_MISMATCH
-LICENSE_LEASE_INVALID
-LICENSE_LEASE_EXPIRED
-LICENSE_LEASE_SEQUENCE_INVALID
-LICENSE_AUTHORITY_UNAVAILABLE
-LICENSE_READ_ONLY
 LICENSE_BLOCKED
+LICENSE_READ_ONLY
 FEATURE_NOT_LICENSED
 LICENSE_LIMIT_REACHED
 ```
+
+Renamed from earlier drafts of this document (decision D7: the service's names are the contract): `LICENSE_INSTALLATION_UNKNOWN` is `UNKNOWN_INSTALLATION`, `LICENSE_INSTALLATION_DISABLED` is `DEACTIVATED_INSTALLATION_USAGE`, `LICENSE_LEASE_SEQUENCE_INVALID` is `LEASE_SEQUENCE_ROLLBACK`, and the service's `LICENSE_LIMIT_REACHED` is `LICENSE_LIMIT_EXCEEDED`. `LICENSE_LEASE_EXPIRED` is never sent: `qbus-server` checks the lease's `exp` itself.
 
 Never expose internal stack traces to customer installations.
 

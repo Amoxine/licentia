@@ -14,15 +14,22 @@ describe('licenseUnusableReason', () => {
     expect(licenseUnusableReason(license(), now, 'ACTIVE')).toBeNull();
   });
 
-  it('accepts both window boundaries (inclusive)', () => {
+  it('accepts validFrom itself and a validUntil exactly a minute away', () => {
     expect(licenseUnusableReason(license({ validFrom: now }), now, 'ACTIVE')).toBeNull();
-    expect(licenseUnusableReason(license({ validUntil: now }), now, 'ACTIVE')).toBeNull();
+    expect(licenseUnusableReason(license({ validUntil: new Date(now.getTime() + 60_000) }), now, 'ACTIVE')).toBeNull();
   });
 
-  it('rejects one millisecond outside either boundary', () => {
+  // A lease issued for less than a minute would lapse before the client could use it
+  it.each([-1, 0, 999, 59_000, 59_999])('rejects a license whose validUntil is %i ms away', (left) => {
+    expect(licenseUnusableReason(license({ validUntil: new Date(now.getTime() + left) }), now, 'ACTIVE')).toEqual({
+      code: 'LICENSE_EXPIRED',
+      message: 'License has expired or is not yet valid.',
+    });
+  });
+
+  it('rejects one millisecond before validFrom', () => {
     const expired = { code: 'LICENSE_EXPIRED', message: 'License has expired or is not yet valid.' };
     expect(licenseUnusableReason(license({ validFrom: new Date(now.getTime() + 1) }), now, 'ACTIVE')).toEqual(expired);
-    expect(licenseUnusableReason(license({ validUntil: new Date(now.getTime() - 1) }), now, 'ACTIVE')).toEqual(expired);
   });
 
   it('maps each status to its code and message', () => {

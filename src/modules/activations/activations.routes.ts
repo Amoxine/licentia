@@ -4,25 +4,26 @@ import { z } from 'zod';
 import * as crypto from 'crypto';
 import { env } from '../../config/env';
 import { prisma } from '../../shared/infrastructure/database/prisma';
-import { hashLicenseKey, verifyInstallationSignature } from '../../shared/infrastructure/crypto/ed25519.service';
+import { hashLicenseKey, isSmallOrderEd25519, verifyInstallationSignature } from '../../shared/infrastructure/crypto/ed25519.service';
 import { licenseUnusableReason } from '../licenses/license-guard';
 import { currentLeaseOf, issueLease, leaseExpiry } from '../leases/lease-issuer';
 import { recordSignal } from '../../shared/signals';
-import { text } from '../../shared/validation';
+import { activationPayload } from '../../shared/signing-payloads';
+import { asciiText, text } from '../../shared/validation';
 
 const challengeSchema = z.object({
-  installationId: text(128),
-  productCode: text(128),
+  installationId: asciiText(128),
+  productCode: asciiText(128),
 });
 
 const activateSchema = z.object({
   licenseKey: text(256),
-  installationId: text(128),
+  installationId: asciiText(128),
   publicKey: text(2048),
-  publicKeyThumbprint: text(128),
-  challengeId: text(256),
+  publicKeyThumbprint: asciiText(128),
+  challengeId: asciiText(256),
   signature: text(1024),
-  clientVersion: text(64),
+  clientVersion: asciiText(64),
 });
 
 export async function activationsRoutes(fastify: FastifyInstance) {
@@ -50,7 +51,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
     const challengeId = `chl_${crypto.randomBytes(16).toString('hex')}_${expiresAtMs}`;
     const nonce = crypto.randomBytes(32).toString('base64url');
 
-    const challengePayload = { installationId, productCode, nonce };
+    const challengePayload = { purpose: 'activate', installationId, productCode, nonce };
     await fastify.redis.set(
       `challenge:${challengeId}`,
       JSON.stringify(challengePayload),
@@ -127,6 +128,15 @@ export async function activationsRoutes(fastify: FastifyInstance) {
 
     const challenge = JSON.parse(challengeDataStr);
 
+    // A renewal challenge is consumed above but never activates
+    if (challenge.purpose !== 'activate') {
+      fastify.metrics.activationFailure('LICENSE_ACTIVATION_CHALLENGE_INVALID');
+      return reply.status(400).send({
+        code: 'LICENSE_ACTIVATION_CHALLENGE_INVALID',
+        message: 'Challenge is invalid or already consumed.',
+      });
+    }
+
     // Verify challenge matches the requested parameters
     if (challenge.installationId !== installationId) {
       fastify.metrics.activationFailure('LICENSE_ACTIVATION_CHALLENGE_INVALID');
@@ -141,8 +151,12 @@ export async function activationsRoutes(fastify: FastifyInstance) {
     let calculatedThumbprint: string;
     try {
       const pubKeyObj = crypto.createPublicKey(publicKey);
-      if (!publicKey.trim().startsWith('-----BEGIN PUBLIC KEY-----') || pubKeyObj.asymmetricKeyType !== 'ed25519') {
-        throw new Error('Not an Ed25519 SPKI public key');
+      if (
+        !publicKey.trim().startsWith('-----BEGIN PUBLIC KEY-----') ||
+        pubKeyObj.asymmetricKeyType !== 'ed25519' ||
+        isSmallOrderEd25519(pubKeyObj)
+      ) {
+        throw new Error('Not a usable Ed25519 SPKI public key');
       }
       canonicalPublicKey = pubKeyObj.export({ type: 'spki', format: 'pem' }) as string;
       const pubKeyDer = pubKeyObj.export({ format: 'der', type: 'spki' });
@@ -165,8 +179,15 @@ export async function activationsRoutes(fastify: FastifyInstance) {
     }
 
     // Verify signature
-    const challengePayload = `${challengeId}.${challenge.nonce}.${installationId}.${challenge.productCode}`;
-    const isValidSignature = verifyInstallationSignature(challengePayload, signature, canonicalPublicKey);
+    const signedPayload = activationPayload({
+      challengeId,
+      nonce: challenge.nonce,
+      installationId,
+      productCode: challenge.productCode,
+      publicKeyThumbprint,
+      clientVersion,
+    });
+    const isValidSignature = verifyInstallationSignature(signedPayload, signature, canonicalPublicKey);
     if (!isValidSignature) {
       fastify.metrics.activationFailure('LICENSE_ACTIVATION_SIGNATURE_INVALID');
       fastify.metrics.recordFraud('LICENSE_ACTIVATION_SIGNATURE_INVALID', 'CRITICAL');
@@ -215,10 +236,10 @@ export async function activationsRoutes(fastify: FastifyInstance) {
 
     // Setup signed lease metadata
     const leaseId = `les_${crypto.randomBytes(16).toString('hex')}`;
-    let sequence: number;
+    let issuedUnderLock: { sequence: number; locked: { validUntil: Date; offlineGraceHours: number } };
 
     try {
-      sequence = await prisma.$transaction(async (tx) => {
+      issuedUnderLock = await prisma.$transaction(async (tx) => {
         // Lock the license row to prevent race conditions on parallel activations
         await tx.$queryRawUnsafe(`SELECT id FROM "licenses" WHERE id = $1 FOR UPDATE`, license.id);
         // Then the customer row (order: license → customer → installation). FOR SHARE: activations and renewals
@@ -230,7 +251,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         // commit while this waits for them. Re-check on the locked rows so the committed change wins.
         const locked = await tx.license.findUniqueOrThrow({
           where: { id: license.id },
-          select: { status: true, validFrom: true, validUntil: true, activationLimit: true },
+          select: { status: true, validFrom: true, validUntil: true, activationLimit: true, offlineGraceHours: true },
         });
         const unusableNow = licenseUnusableReason(locked, now, customer.status);
         if (unusableNow) {
@@ -337,7 +358,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
             installationId: inst.id,
             sequence,
             issuedAt: now,
-            expiresAt: leaseExpiry(now),
+            expiresAt: leaseExpiry(now, locked.validUntil),
           },
         });
 
@@ -358,7 +379,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
           },
         });
 
-        return sequence;
+        return { sequence, locked };
       });
     } catch (err: any) {
       if (err.message === 'LICENSE_UNUSABLE') {
@@ -408,7 +429,9 @@ export async function activationsRoutes(fastify: FastifyInstance) {
       throw err;
     }
 
-    const issued = await issueLease(license, { leaseId, installationId, thumbprint: publicKeyThumbprint, sequence, now });
+    // The lease terms an admin can change (validUntil, offlineGraceHours) as read under the lock
+    const { sequence, locked } = issuedUnderLock;
+    const issued = await issueLease({ ...license, ...locked }, { leaseId, installationId, thumbprint: publicKeyThumbprint, sequence, now });
 
     // Record activation success metric!
     fastify.metrics.activationSuccess(license.product.code, license.edition);

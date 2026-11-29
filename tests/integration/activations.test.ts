@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import * as crypto from 'crypto';
 import * as jose from 'jose';
 import { stubHydra, unstubHydra } from '../support/hydra-stub';
+import { activationPayload } from '../../src/shared/signing-payloads';
+import { RSA_PRIVATE_KEY, RSA_PUBLIC_KEY } from '../support/rsa-fixture';
 import { waitForLockWait } from '../support/lock-wait';
 import { app } from '../../src/app';
 import { prisma } from '../../src/shared/infrastructure/database/prisma';
@@ -175,7 +177,7 @@ describe('Activations Integration Tests', () => {
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
       // 2. Sign challenge
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${productCode}`;
+      const verificationData = activationPayload({ challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       // 3. Request activation
@@ -313,7 +315,7 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${productCode}`;
+      const verificationData = activationPayload({ challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -345,7 +347,7 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${productCode}`;
+      const verificationData = activationPayload({ challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -377,7 +379,7 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${productCode}`;
+      const verificationData = activationPayload({ challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -411,7 +413,7 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${productCode}`;
+      const verificationData = activationPayload({ challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -455,7 +457,7 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${productCode}`;
+      const verificationData = activationPayload({ challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -487,7 +489,9 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.${installationId}.some-other-product`;
+      const verificationData = activationPayload({
+        challengeId, nonce, installationId, productCode: 'some-other-product', publicKeyThumbprint, clientVersion,
+      });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -520,7 +524,9 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.different_inst.${productCode}`;
+      const verificationData = activationPayload({
+        challengeId, nonce, installationId: 'different_inst', productCode, publicKeyThumbprint, clientVersion,
+      });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -564,7 +570,7 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${productCode}`;
+      const verificationData = activationPayload({ challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       // Attempt to activate licenseKey2 with the same installationId
@@ -609,7 +615,7 @@ describe('Activations Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${productCode}`;
+      const verificationData = activationPayload({ challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -659,7 +665,9 @@ describe('Activations Integration Tests', () => {
         });
         const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-        const verificationData = `${challengeId}.${nonce}.${id}.${productCode}`;
+        const verificationData = activationPayload({
+          challengeId, nonce, installationId: id, productCode, publicKeyThumbprint: keys.thumbprint, clientVersion,
+        });
         const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), keys.privateKey).toString('base64url');
 
         return () => app.inject({
@@ -975,6 +983,132 @@ describe('Activations Integration Tests', () => {
         expect(await prisma.licenseEvent.count({ where: { type: 'LICENSE_ACTIVATED' } })).toBe(0);
       });
 
+      // The signed lease, the response and the stored lease row agree on exp
+      const expectLeaseExpiry = async (response: { statusCode: number; body: string }, exp: number) => {
+        expect(response.statusCode).toBe(200);
+        const body = JSON.parse(response.body);
+        const claims = jose.decodeJwt(body.lease);
+        expect(claims.exp).toBe(exp);
+        expect(claims.nbf).toBe(claims.iat);
+        expect(body.leaseExpiresAt).toBe(new Date(exp * 1000).toISOString());
+        expect((await prisma.licenseLease.findUniqueOrThrow({ where: { leaseId: claims.jti! } })).expiresAt.getTime()).toBe(exp * 1000);
+        return claims;
+      };
+
+      it('should sign a full-lifetime lease with nbf, offlineGraceHours and the key id', async () => {
+        const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
+
+        const response = await activate(licenseKey);
+
+        const iat = jose.decodeJwt(JSON.parse(response.body).lease).iat!;
+        const claims = await expectLeaseExpiry(response, iat + 24 * 3600);
+        expect(claims.offlineGraceHours).toBe(72);
+        expect(jose.decodeProtectedHeader(JSON.parse(response.body).lease)).toEqual({ alg: 'EdDSA', kid: expect.stringMatching(/^[0-9a-f]{16}$/) });
+      });
+
+      it('should not let a lease outlive its license: exp is capped at validUntil', async () => {
+        const validUntil = new Date(Date.now() + 2 * 3600 * 1000 + 750);
+        const { key: licenseKey } = await createTestLicense('ACTIVE', 2, { from: new Date(Date.now() - 3600 * 1000), until: validUntil });
+
+        await expectLeaseExpiry(await activate(licenseKey), Math.floor(validUntil.getTime() / 1000));
+      });
+
+      // An admin shortening the license (or changing its grace) while the activation waits for the lock: the lease
+      // carries the committed terms, not the ones read before the lock
+      // Cut to 2 h, the license caps exp (and leaves no grace); cut grace shows in the claim (the license outlasts it)
+      it.each([
+        ['validUntil', () => ({ validUntil: new Date(Date.now() + 2 * 3600 * 1000) }), 0],
+        ['offlineGraceHours', () => ({ offlineGraceHours: 5 }), 5],
+      ] as const)('should sign %s as read under the license lock', async (_label, change, grace) => {
+        const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+        const data = change();
+
+        const { pending } = await prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM "licenses" WHERE id = ${license.id} FOR UPDATE`;
+          const pending = activate(licenseKey);
+          await waitForLockWait();
+          await tx.license.update({ where: { id: license.id }, data });
+          return { pending };
+        });
+        const response = await pending;
+
+        const iat = jose.decodeJwt(JSON.parse(response.body).lease).iat!;
+        const exp = 'validUntil' in data ? Math.floor(data.validUntil.getTime() / 1000) : iat + 24 * 3600;
+        const claims = await expectLeaseExpiry(response, exp);
+        expect(claims.offlineGraceHours).toBe(grace);
+      }, RACE_TIMEOUT);
+
+      // A license with less than a minute left is refused as expired, before any slot, installation or lease is written.
+      // Server time is frozen at a whole second, so the time left is exact.
+      describe('a license about to end', () => {
+        const atFrozenTime = async <T>(run: (frozen: number) => Promise<T>) => {
+          vi.useFakeTimers({ toFake: ['Date'] });
+          try {
+            const frozen = Math.floor(Date.now() / 1000) * 1000;
+            vi.setSystemTime(frozen);
+            return await run(frozen);
+          } finally {
+            vi.useRealTimers();
+          }
+        };
+
+        it.each([0, 999, 59_000, 59_999])('should refuse a first activation with %i ms left and write nothing', async (left) => {
+          await atFrozenTime(async (frozen) => {
+            const { key: licenseKey } = await createTestLicense('ACTIVE', 2, { from: new Date(frozen - 3600_000), until: new Date(frozen + left) });
+
+            const response = await activate(licenseKey);
+
+            expect(JSON.parse(response.body).code).toBe('LICENSE_EXPIRED');
+          });
+          expect(await prisma.installation.count()).toBe(0);
+          expect(await prisma.licenseLease.count()).toBe(0);
+          expect(await prisma.licenseEvent.count()).toBe(0);
+        });
+
+        it('should activate with exactly a minute left, for a one-minute lease', async () => {
+          await atFrozenTime(async (frozen) => {
+            const { key: licenseKey } = await createTestLicense('ACTIVE', 2, { from: new Date(frozen - 3600_000), until: new Date(frozen + 60_000) });
+
+            const response = await activate(licenseKey);
+
+            expect(response.statusCode).toBe(200);
+            const claims = jose.decodeJwt(JSON.parse(response.body).lease);
+            expect([claims.iat, claims.exp, claims.offlineGraceHours]).toEqual([frozen / 1000, frozen / 1000 + 60, 0]);
+          });
+        });
+
+        it('should refuse a re-activation with 30 s left and leave the installation as it was', async () => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2, {
+            from: new Date(Date.now() - 3600_000), until: new Date(Date.now() + 30_000),
+          });
+          const seeded = await seedInstallation(license.id, 'ACTIVE');
+
+          const response = await activate(licenseKey);
+
+          expect(JSON.parse(response.body).code).toBe('LICENSE_EXPIRED');
+          const after = await prisma.installation.findUniqueOrThrow({ where: { id: seeded.id } });
+          expect([after.lastSeenAt, after.lastLeaseSequence]).toEqual([seeded.lastSeenAt, seeded.lastLeaseSequence]);
+          expect((await prisma.licenseLease.findMany()).map((l) => l.leaseId)).toEqual(['les_seeded']);
+        });
+
+        // Shortened by an admin while the activation waits for the license lock: the re-check under the lock refuses it
+        it('should refuse an activation whose license is cut to 30 s while it waits for the lock', async () => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+
+          const { pending } = await prisma.$transaction(async (tx) => {
+            await tx.$queryRaw`SELECT id FROM "licenses" WHERE id = ${license.id} FOR UPDATE`;
+            const pending = activate(licenseKey);
+            await waitForLockWait();
+            await tx.license.update({ where: { id: license.id }, data: { validUntil: new Date(Date.now() + 30_000) } });
+            return { pending };
+          });
+
+          expect(JSON.parse((await pending).body).code).toBe('LICENSE_EXPIRED');
+          expect(await prisma.installation.count()).toBe(0);
+          expect(await prisma.licenseLease.count()).toBe(0);
+        }, RACE_TIMEOUT);
+      });
+
       it('should never hold more installations than a limit lowered concurrently by an admin', async () => {
         for (let i = 0; i < 10; i++) {
           const { key: licenseKey, license } = await createTestLicense('ACTIVE', 3);
@@ -1090,7 +1224,8 @@ describe('Activations Integration Tests', () => {
         }, RACE_TIMEOUT);
       });
 
-      it('should accept a valid surrogate pair (emoji) in clientVersion', async () => {
+      // Signed fields are printable ASCII (the signed payload joins them with newlines), even when correctly signed
+      it('should reject a non-ASCII clientVersion (emoji) and store nothing', async () => {
         const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
         const challengeResponse = await app.inject({
           method: 'POST',
@@ -1098,17 +1233,20 @@ describe('Activations Integration Tests', () => {
           payload: { installationId, productCode }
         });
         const { challengeId, nonce } = JSON.parse(challengeResponse.body);
-        const signature = crypto.sign(null, Buffer.from(`${challengeId}.${nonce}.${installationId}.${productCode}`, 'utf8'), clientPrivateKeyPem)
-          .toString('base64url');
+        const version = '1.0.0-\u{1F600}';
+        const signature = crypto.sign(null, Buffer.from(activationPayload({
+          challengeId, nonce, installationId, productCode, publicKeyThumbprint, clientVersion: version,
+        }), 'utf8'), clientPrivateKeyPem).toString('base64url');
 
         const response = await app.inject({
           method: 'POST',
           url: '/v1/activations',
-          payload: { licenseKey, installationId, publicKey: clientPublicKeyPem, publicKeyThumbprint, challengeId, signature, clientVersion: '1.0.0-\u{1F600}' }
+          payload: { licenseKey, installationId, publicKey: clientPublicKeyPem, publicKeyThumbprint, challengeId, signature, clientVersion: version }
         });
 
-        expect(response.statusCode).toBe(200);
-        expect((await prisma.installation.findUniqueOrThrow({ where: { installationCode: installationId } })).lastVersion).toBe('1.0.0-\u{1F600}');
+        expect(response.statusCode).toBe(400);
+        expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+        expect(await prisma.installation.count()).toBe(0);
       });
 
       describe('customer status', () => {
@@ -1196,18 +1334,51 @@ describe('Activations Integration Tests', () => {
         expect(await prisma.licenseLease.count()).toBe(0);
       });
 
-      it('should reject a non-Ed25519 public key', async () => {
+      // Small-order points (any encoding, either x sign bit, y >= p): a signature can verify without a private key
+      const smallOrderKeys = [
+        '00'.repeat(32), `01${'00'.repeat(31)}`, `ec${'ff'.repeat(30)}7f`, `ed${'ff'.repeat(30)}7f`, `ee${'ff'.repeat(30)}7f`,
+        '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05',
+        'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a',
+      ].flatMap((y) => [0, 0x80].map((sign) => {
+        const raw = Buffer.from(y, 'hex');
+        raw[31] |= sign;
+        return raw.toString('hex');
+      }));
+
+      it.each(smallOrderKeys)('should reject the small-order public key %s and store nothing', async (raw) => {
         const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
-        const rsa = crypto.generateKeyPairSync('rsa', {
-          modulusLength: 2048,
-          publicKeyEncoding: { type: 'spki', format: 'pem' },
-          privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
-        });
+        const publicKey = crypto.createPublicKey({
+          key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(raw, 'hex')]), format: 'der', type: 'spki',
+        }).export({ type: 'spki', format: 'pem' }) as string;
+
+        const response = await activate(licenseKey, installationId, { publicKey, privateKey: clientPrivateKeyPem, thumbprint: thumbprintOf(publicKey) });
+
+        expect(JSON.parse(response.body)).toEqual({ code: 'BAD_REQUEST', message: 'Invalid public key format.' });
+        expect(await prisma.installation.count()).toBe(0);
+      });
+
+      // The thumbprint is "sha256:" + lowercase hex of SHA-256(SPKI DER), compared as an exact string
+      it.each([
+        ['another key', () => thumbprintOf(newKeys().publicKey)],
+        ['upper-case hex', () => `sha256:${publicKeyThumbprint.slice('sha256:'.length).toUpperCase()}`],
+        ['no sha256: prefix', () => publicKeyThumbprint.slice('sha256:'.length)],
+      ])('should reject a signed activation whose publicKeyThumbprint is of %s', async (_label, thumbprint) => {
+        const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
 
         const response = await activate(licenseKey, installationId, {
-          publicKey: rsa.publicKey,
-          privateKey: rsa.privateKey,
-          thumbprint: thumbprintOf(rsa.publicKey),
+          publicKey: clientPublicKeyPem, privateKey: clientPrivateKeyPem, thumbprint: thumbprint(),
+        });
+
+        expect(JSON.parse(response.body)).toEqual({ code: 'BAD_REQUEST', message: 'Public key thumbprint mismatch.' });
+        expect(await prisma.installation.count()).toBe(0);
+      });
+
+      it('should reject a non-Ed25519 public key', async () => {
+        const { key: licenseKey } = await createTestLicense('ACTIVE', 2);
+        const response = await activate(licenseKey, installationId, {
+          publicKey: RSA_PUBLIC_KEY,
+          privateKey: RSA_PRIVATE_KEY,
+          thumbprint: thumbprintOf(RSA_PUBLIC_KEY),
         });
 
         expect(response.statusCode).toBe(400);
@@ -1316,6 +1487,27 @@ describe('Activations Integration Tests', () => {
           expect(response.statusCode).toBe(400);
           expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
         }
+      });
+
+      // Signed fields are joined with '\n' into the signed payload, so they must be printable ASCII
+      const notPrintableAscii = ['a\nb', 'a\rb', 'a\tb', 'a\u007fb', 'café', '\u{1F600}'];
+
+      it.each([
+        ['/v1/activations', 'installationId'],
+        ['/v1/activations', 'publicKeyThumbprint'],
+        ['/v1/activations', 'challengeId'],
+        ['/v1/activations', 'clientVersion'],
+        ['/v1/activations/challenges', 'installationId'],
+        ['/v1/activations/challenges', 'productCode'],
+      ])('%s should reject a newline, control or non-ASCII character in %s', async (url, field) => {
+        const body = url === '/v1/activations' ? validBody() : { installationId, productCode };
+        for (const value of notPrintableAscii) {
+          const response = await app.inject({ method: 'POST', url, payload: { ...body, [field]: value } });
+
+          expect(response.statusCode).toBe(400);
+          expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+        }
+        expect(await prisma.installation.count()).toBe(0);
       });
 
       it('should reject an oversized productCode on the challenge endpoint', async () => {

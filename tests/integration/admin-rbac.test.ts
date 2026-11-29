@@ -843,9 +843,12 @@ describe('admin input validation', () => {
     ['a customer name over 200 chars', '/v1/admin/customers', () => ({ code: 'c_long_name', name: 'n'.repeat(201) })],
     ['a NUL in a customer name', '/v1/admin/customers', () => ({ code: 'c_nul', name: 'a\u0000b' })],
     ['a product code over 64 chars', '/v1/admin/products', () => ({ code: 'p'.repeat(65), name: 'N' })],
+    // Installations sign the product code (printable ASCII only): any other product could never be activated
+    ['a non-ASCII product code', '/v1/admin/products', () => ({ code: 'qbus-caf\u00e9', name: 'N' })],
+    ['a newline in a product code', '/v1/admin/products', () => ({ code: 'qbus\nplatform', name: 'N' })],
     ['activationLimit over 100000', '/v1/admin/licenses', () => ({ ...validLicense(), activationLimit: 100_001 })],
     ['activationLimit 0', '/v1/admin/licenses', () => ({ ...validLicense(), activationLimit: 0 })],
-    ['offlineGraceHours over 8760', '/v1/admin/licenses', () => ({ ...validLicense(), offlineGraceHours: 8761 })],
+    ['offlineGraceHours over 720', '/v1/admin/licenses', () => ({ ...validLicense(), offlineGraceHours: 721 })],
     ['a limit value over INT4', '/v1/admin/licenses', () => ({ ...validLicense(), limits: [{ name: 'l', value: 2_147_483_648 }] })],
     ['a feature over 128 chars', '/v1/admin/licenses', () => ({ ...validLicense(), entitlements: [{ feature: 'f'.repeat(129), enabled: true }] })],
     ['a NUL in a feature', '/v1/admin/licenses', () => ({ ...validLicense(), entitlements: [{ feature: 'f\u0000', enabled: true }] })],
@@ -883,7 +886,7 @@ describe('admin input validation', () => {
     const response = await call('test-admin', 'POST', '/v1/admin/licenses', {
       ...validLicense(),
       activationLimit: 100_000,
-      offlineGraceHours: 8760,
+      offlineGraceHours: 720,
       limits: [{ name: 'l'.repeat(128), value: 2_147_483_647 }],
       entitlements: Array.from({ length: 200 }, (_, i) => ({ feature: `f${i}`, enabled: true })),
     });
@@ -892,7 +895,7 @@ describe('admin input validation', () => {
 
   it.each([
     ['activationLimit over 100000', { activationLimit: 100_001 }],
-    ['offlineGraceHours over 8760', { offlineGraceHours: 8761 }],
+    ['offlineGraceHours over 720', { offlineGraceHours: 721 }],
   ])('PATCH license rejects %s', async (_label, body) => {
     const response = await call('test-admin', 'PATCH', `/v1/admin/licenses/${s.license.id}`, body);
     expect(response.statusCode).toBe(400);

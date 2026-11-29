@@ -2,10 +2,14 @@ import { Customer, License, LicenseEntitlement, LicenseLimit, Prisma, Product } 
 import { env } from '../../config/env';
 import { signLease } from '../../shared/infrastructure/crypto/ed25519.service';
 
-const LEASE_TTL_SECONDS = 24 * 60 * 60;
-const REFRESH_INTERVAL_MS = 30 * 60 * 1000;
+const LEASE_SECONDS = env.LICENSE_LEASE_HOURS * 60 * 60;
+const REFRESH_INTERVAL_SECONDS = env.LICENSE_RENEWAL_INTERVAL_MINUTES * 60;
+// The admin API's offlineGraceHours maximum: a legacy or restored row above it must not widen the offline window
+const MAX_GRACE_HOURS = 720;
 
-type LeaseLicense = Pick<License, 'id' | 'edition'> & {
+// validUntil and offlineGraceHours must come from the license row read under the license lock: an admin can change
+// them while an activation or renewal waits for it.
+type LeaseLicense = Pick<License, 'id' | 'edition' | 'validUntil' | 'offlineGraceHours'> & {
   customer: Pick<Customer, 'code'>;
   product: Pick<Product, 'code'>;
   entitlements: Pick<LicenseEntitlement, 'feature' | 'enabled'>[];
@@ -16,9 +20,11 @@ type LeaseLicense = Pick<License, 'id' | 'edition'> & {
 export const currentLeaseOf = (db: Pick<Prisma.TransactionClient, 'licenseLease'>, installationId: string) =>
   db.licenseLease.findFirst({ where: { installationId }, orderBy: { sequence: 'desc' } });
 
-// Expiry of a lease issued at `now` (whole seconds), for the LicenseLease row and the `exp` claim.
-export function leaseExpiry(now: Date): Date {
-  return new Date((Math.floor(now.getTime() / 1000) + LEASE_TTL_SECONDS) * 1000);
+// Expiry of a lease issued at `now` (whole seconds), for the LicenseLease row and the `exp` claim: LICENSE_LEASE_HOURS
+// later, but never past the license's validUntil.
+export function leaseExpiry(now: Date, validUntil: Date): Date {
+  const iat = Math.floor(now.getTime() / 1000);
+  return new Date(Math.min(iat + LEASE_SECONDS, Math.floor(validUntil.getTime() / 1000)) * 1000);
 }
 
 export async function issueLease(
@@ -35,7 +41,14 @@ export async function issueLease(
     limits[lim.name] = lim.value;
   }
 
-  const expiresAt = leaseExpiry(lease.now);
+  // One clock, in whole seconds, for every time in the lease and the response
+  const iat = Math.floor(lease.now.getTime() / 1000);
+  const exp = leaseExpiry(lease.now, license.validUntil).getTime() / 1000;
+  // Offline grace never reaches past validUntil (exp + grace <= validUntil) nor past the 720 h maximum
+  const hoursLeftAfterExp = Math.floor((Math.floor(license.validUntil.getTime() / 1000) - exp) / 3600);
+  const graceHours = Math.min(license.offlineGraceHours, MAX_GRACE_HOURS, Math.max(0, hoursLeftAfterExp));
+  // Renew after the interval, but with a tenth of the lease still left, and never before now
+  const refreshAt = Math.max(iat, Math.min(iat + REFRESH_INTERVAL_SECONDS, exp - Math.ceil((exp - iat) / 10)));
   const token = await signLease({
     iss: env.LICENSE_ISSUER,
     aud: env.LICENSE_AUDIENCE,
@@ -48,14 +61,16 @@ export async function issueLease(
     installationKeyThumbprint: lease.thumbprint,
     entitlements,
     limits,
+    offlineGraceHours: graceHours,
     sequence: lease.sequence,
-    iat: Math.floor(lease.now.getTime() / 1000),
-    exp: expiresAt.getTime() / 1000,
+    iat,
+    nbf: iat,
+    exp,
   });
 
   return {
     lease: token,
-    leaseExpiresAt: expiresAt.toISOString(),
-    nextRefreshAt: new Date(lease.now.getTime() + REFRESH_INTERVAL_MS).toISOString(),
+    leaseExpiresAt: new Date(exp * 1000).toISOString(),
+    nextRefreshAt: new Date(refreshAt * 1000).toISOString(),
   };
 }

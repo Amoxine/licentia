@@ -3,6 +3,7 @@ import * as crypto from 'crypto';
 import * as jose from 'jose';
 import { Prisma } from '@prisma/client';
 import { stubHydra, unstubHydra } from '../support/hydra-stub';
+import { activationPayload, heartbeatPayload, renewalPayload } from '../../src/shared/signing-payloads';
 import { waitForLockWait } from '../support/lock-wait';
 import { app } from '../../src/app';
 import { prisma } from '../../src/shared/infrastructure/database/prisma';
@@ -155,9 +156,10 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
   const sign = (data: string) => crypto.sign(null, Buffer.from(data, 'utf8'), clientPrivateKeyPem).toString('base64url');
   const outcome = (r: { statusCode: number; body: string }) => (r.statusCode === 200 ? 200 : JSON.parse(r.body).code);
   type LeaseRef = { leaseId: string; sequence: number };
+  type Usage = Parameters<typeof renewalPayload>[0]['usage'];
 
   // Fetches and signs a renewal challenge for `lease`; the returned function sends the renewal itself.
-  const prepareRenewal = async (lease: LeaseRef, usage?: object) => {
+  const prepareRenewal = async (lease: LeaseRef, usage?: Usage) => {
     const challengeResponse = await app.inject({
       method: 'POST',
       url: '/v1/leases/renewal-challenges',
@@ -165,7 +167,9 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
     });
     expect(challengeResponse.statusCode).toBe(200);
     const { challengeId, nonce } = JSON.parse(challengeResponse.body);
-    const signature = sign(`${challengeId}.${nonce}.${installationId}.${lease.leaseId}.${lease.sequence}.${clientVersion}`);
+    const signature = sign(renewalPayload({
+      challengeId, nonce, installationId, currentLeaseId: lease.leaseId, currentLeaseSequence: lease.sequence, clientVersion, usage,
+    }));
 
     return () => app.inject({
       method: 'POST',
@@ -192,7 +196,7 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       payload: { installationId: id, productCode },
     });
     const { challengeId, nonce } = JSON.parse(challengeResponse.body);
-    const signature = sign(`${challengeId}.${nonce}.${id}.${productCode}`);
+    const signature = sign(activationPayload({ challengeId, nonce, installationId: id, productCode, publicKeyThumbprint, clientVersion }));
 
     return () => app.inject({
       method: 'POST',
@@ -202,14 +206,14 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
   };
 
   // A heartbeat for `lease`, signed over its timestamp (now by default).
-  const heartbeatBody = (lease: LeaseRef, { timestamp = new Date().toISOString(), usage }: { timestamp?: string; usage?: object } = {}) => ({
+  const heartbeatBody = (lease: LeaseRef, { timestamp = new Date().toISOString(), usage }: { timestamp?: string; usage?: Usage } = {}) => ({
     installationId,
     leaseId: lease.leaseId,
     leaseSequence: lease.sequence,
     clientVersion,
     timestamp,
     usage,
-    signature: sign(`${installationId}.${lease.leaseId}.${lease.sequence}.${clientVersion}.${timestamp}`),
+    signature: sign(heartbeatPayload({ installationId, leaseId: lease.leaseId, leaseSequence: lease.sequence, clientVersion, timestamp, usage })),
   });
 
   const sendHeartbeat = (payload: object) => app.inject({ method: 'POST', url: '/v1/heartbeats', payload });
@@ -394,9 +398,12 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       });
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
-      // Sign: challengeId + "." + nonce + "." + installationId + "." + currentLeaseId + "." + currentLeaseSequence + "." + clientVersion
+      // Signs the renewal payload, usage included (src/shared/signing-payloads.ts)
       const currentLeaseSequence = 5;
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${lease.leaseId}.${currentLeaseSequence}.${clientVersion}`;
+      const usage = { users: 50, vehicles: 5 };
+      const verificationData = renewalPayload({
+        challengeId, nonce, installationId, currentLeaseId: lease.leaseId, currentLeaseSequence, clientVersion, usage,
+      });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -409,10 +416,7 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
           challengeId,
           signature,
           clientVersion,
-          usage: {
-            users: 50,
-            vehicles: 5
-          }
+          usage,
         }
       });
 
@@ -445,7 +449,10 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
       const currentLeaseSequence = 5;
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${lease.leaseId}.${currentLeaseSequence}.${clientVersion}`;
+      const usage = { users: 150 }; // exceeds max_users of 100
+      const verificationData = renewalPayload({
+        challengeId, nonce, installationId, currentLeaseId: lease.leaseId, currentLeaseSequence, clientVersion, usage,
+      });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -458,9 +465,7 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
           challengeId,
           signature,
           clientVersion,
-          usage: {
-            users: 150, // exceeds max_users of 100
-          }
+          usage,
         }
       });
 
@@ -484,7 +489,9 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
       const currentLeaseSequence = 4; // rollback attempt
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${lease.leaseId}.${currentLeaseSequence}.${clientVersion}`;
+      const verificationData = renewalPayload({
+        challengeId, nonce, installationId, currentLeaseId: lease.leaseId, currentLeaseSequence, clientVersion,
+      });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
@@ -520,7 +527,9 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       const { challengeId, nonce } = JSON.parse(challengeResponse.body);
 
       const currentLeaseSequence = 5;
-      const verificationData = `${challengeId}.${nonce}.${installationId}.${lease.leaseId}.${currentLeaseSequence}.${clientVersion}`;
+      const verificationData = renewalPayload({
+        challengeId, nonce, installationId, currentLeaseId: lease.leaseId, currentLeaseSequence, clientVersion,
+      });
       const signature = crypto.sign(null, Buffer.from(verificationData, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const reqPayload = {
@@ -689,6 +698,93 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
         eventType ? [[eventType, 'CRITICAL', license.id, installation.id]] : []);
     }, RACE_TIMEOUT);
 
+    // An admin shortening the license (or cutting its grace) while the renewal waits for the lock: the lease carries the
+    // committed terms, not the ones read before the lock. Cut to 2 h, the license caps exp (leaving no grace); a cut
+    // grace shows in the claim. The response and the stored row agree with the claim.
+    it.each([
+      ['validUntil', () => ({ validUntil: new Date(Date.now() + 2 * 3600 * 1000 + 750) }), 0],
+      ['offlineGraceHours', () => ({ offlineGraceHours: 5 }), 5],
+    ] as const)('should sign %s as read under the license lock', async (_label, change, grace) => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 5);
+      const send = await prepareRenewal(lease);
+      const data = change();
+
+      const { pending } = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "licenses" WHERE id = ${license.id} FOR UPDATE`;
+        const pending = send();
+        await waitForLockWait();
+        await tx.license.update({ where: { id: license.id }, data });
+        return { pending };
+      });
+      const response = await pending;
+
+      expect(response.statusCode).toBe(200);
+      const body = JSON.parse(response.body);
+      const claims = jose.decodeJwt(body.lease);
+      const exp = 'validUntil' in data ? Math.floor(data.validUntil.getTime() / 1000) : claims.iat! + 24 * 3600;
+      expect(claims).toMatchObject({ exp, nbf: claims.iat, offlineGraceHours: grace, sequence: 6 });
+      expect(body.leaseExpiresAt).toBe(new Date(exp * 1000).toISOString());
+      expect((await prisma.licenseLease.findUniqueOrThrow({ where: { leaseId: claims.jti! } })).expiresAt.getTime()).toBe(exp * 1000);
+    }, RACE_TIMEOUT);
+
+    // Less than a minute left: refused as expired, the current lease stays. Prepared first (the challenge endpoint
+    // refuses such a license too); server time frozen at a whole second so the time left is exact.
+    it.each([
+      [0, 'LICENSE_EXPIRED'],
+      [999, 'LICENSE_EXPIRED'],
+      [59_000, 'LICENSE_EXPIRED'],
+      [59_999, 'LICENSE_EXPIRED'],
+      [60_000, 200],
+    ] as const)('should answer a renewal with %i ms of license left with %s', async (left, expected) => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 5);
+      const send = await prepareRenewal(lease);
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const frozen = Math.floor(Date.now() / 1000) * 1000;
+        vi.setSystemTime(frozen);
+        await prisma.license.update({ where: { id: license.id }, data: { validUntil: new Date(frozen + left) } });
+
+        expect(outcome(await send())).toBe(expected);
+      } finally {
+        vi.useRealTimers();
+      }
+      const leases = await prisma.licenseLease.findMany();
+      expect(leases.map((l) => l.sequence)).toEqual(expected === 200 ? [6] : [5]);
+    });
+
+    it('should refuse a renewal whose license is cut to 30 s while it waits for the lock', async () => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 5);
+      const send = await prepareRenewal(lease);
+
+      const { pending } = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "licenses" WHERE id = ${license.id} FOR UPDATE`;
+        const pending = send();
+        await waitForLockWait();
+        await tx.license.update({ where: { id: license.id }, data: { validUntil: new Date(Date.now() + 30_000) } });
+        return { pending };
+      });
+
+      expect(outcome(await pending)).toBe('LICENSE_EXPIRED');
+      expect((await prisma.licenseLease.findMany()).map((l) => [l.leaseId, l.sequence])).toEqual([[lease.leaseId, 5]]);
+      expect((await installationRow()).lastSeenAt).toBeNull();
+    }, RACE_TIMEOUT);
+
+    it('should renew for the full lease lifetime when the license outlasts it', async () => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 5);
+
+      const response = await renew(lease);
+
+      expect(response.statusCode).toBe(200);
+      const claims = jose.decodeJwt(JSON.parse(response.body).lease);
+      expect(claims.exp! - claims.iat!).toBe(24 * 3600);
+      expect(claims).toMatchObject({ nbf: claims.iat, offlineGraceHours: 72 });
+    });
+
     it('should report the status read under the lock in a DEACTIVATED_INSTALLATION_USAGE refusal', async () => {
       const { license } = await createTestLicense('ACTIVE');
       const { installation, lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 5);
@@ -828,8 +924,8 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 10);
 
       const timestamp = new Date().toISOString();
-      const heartbeatPayload = `${installationId}.${lease.leaseId}.10.${clientVersion}.${timestamp}`;
-      const signature = crypto.sign(null, Buffer.from(heartbeatPayload, 'utf8'), clientPrivateKeyPem).toString('base64url');
+      const signedPayload = heartbeatPayload({ installationId, leaseId: lease.leaseId, leaseSequence: 10, clientVersion, timestamp, usage: { users: 42 } });
+      const signature = crypto.sign(null, Buffer.from(signedPayload, 'utf8'), clientPrivateKeyPem).toString('base64url');
 
       const response = await app.inject({
         method: 'POST',
@@ -1123,28 +1219,100 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       await expectNothingWritten(lease);
     });
 
-    it('should accept a valid surrogate pair (emoji) in text fields', async () => {
+    // Signed fields are joined with '\n' into the signed payload, so they must be printable ASCII
+    it.each([
+      ['/v1/leases/renewal-challenges', 'installationId'],
+      ['/v1/leases/renewal-challenges', 'leaseId'],
+      ['/v1/leases/renew', 'installationId'],
+      ['/v1/leases/renew', 'currentLeaseId'],
+      ['/v1/leases/renew', 'challengeId'],
+      ['/v1/leases/renew', 'clientVersion'],
+      ['/v1/heartbeats', 'installationId'],
+      ['/v1/heartbeats', 'leaseId'],
+      ['/v1/heartbeats', 'clientVersion'],
+    ] as const)('%s should answer 400 to a newline, control or non-ASCII character in %s', async (url, field) => {
       const { license } = await createTestLicense('ACTIVE');
       const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 3);
-      const emoji = '\u{1F600}';
 
-      const challenge = await app.inject({
-        method: 'POST',
-        url: '/v1/leases/renewal-challenges',
-        payload: { installationId: `inst_${emoji}`, leaseId: lease.leaseId },
-      });
-      expect(JSON.parse(challenge.body).code).toBe('UNKNOWN_INSTALLATION');
+      for (const value of ['a\nb', 'a\rb', 'a\tb', 'a\u007fb', 'café', '\u{1F600}']) {
+        const response = await app.inject({ method: 'POST', url, payload: { ...bodies(lease)[url], [field]: value } });
+        expect(response.statusCode).toBe(400);
+        expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+      }
+      await expectNothingWritten(lease);
+    });
 
+    it('should refuse a correctly signed heartbeat with a non-ASCII (emoji) clientVersion', async () => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 3);
       const timestamp = new Date().toISOString();
-      const version = `1.0.0-${emoji}`;
+      const version = '1.0.0-\u{1F600}';
+
       const heartbeat = await sendHeartbeat({
         ...heartbeatBody(lease),
         clientVersion: version,
         timestamp,
-        signature: sign(`${installationId}.${lease.leaseId}.${lease.sequence}.${version}.${timestamp}`),
+        signature: sign(heartbeatPayload({ installationId, leaseId: lease.leaseId, leaseSequence: lease.sequence, clientVersion: version, timestamp })),
       });
-      expect(heartbeat.statusCode).toBe(200);
-      expect((await installationRow()).lastVersion).toBe(version);
+
+      expect(heartbeat.statusCode).toBe(400);
+      expect(JSON.parse(heartbeat.body).code).toBe('BAD_REQUEST');
+      await expectNothingWritten(lease);
+    });
+
+    // UTC with a Z suffix only; each is signed correctly, so the format alone is refused
+    it.each([
+      ['a +00:00 offset', (iso: string) => iso.replace('Z', '+00:00')],
+      ['no zone', (iso: string) => iso.replace('Z', '')],
+      ['a date only', (iso: string) => iso.slice(0, 10)],
+      ['an RFC 7231 date', (iso: string) => new Date(iso).toUTCString()],
+      ['a non-ASCII character', (iso: string) => iso.replace('T', '\u00a0')],
+    ])('/v1/heartbeats should answer 400 to a timestamp with %s', async (_label, format) => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 3);
+
+      const response = await sendHeartbeat(heartbeatBody(lease, { timestamp: format(new Date().toISOString()) }));
+
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+      await expectNothingWritten(lease);
+    });
+
+    // Usage is signed canonically over six known keys: an unknown key is refused, not dropped. Signed over the known
+    // counts, so a lenient schema (dropping the unknown key) would let these through.
+    it('/v1/heartbeats should answer 400 to an unknown usage key', async () => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 3);
+
+      const response = await sendHeartbeat({ ...heartbeatBody(lease, { usage: { users: 1 } }), usage: { users: 1, seats: 2 } });
+
+      expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+      await expectNothingWritten(lease);
+      expect((await installationRow()).lastUsage).toBeNull();
+    });
+
+    it('/v1/leases/renew should answer 400 to an unknown usage key', async () => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 3);
+      const { challengeId, nonce } = JSON.parse((await app.inject({
+        method: 'POST', url: '/v1/leases/renewal-challenges', payload: { installationId, leaseId: lease.leaseId },
+      })).body);
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/v1/leases/renew',
+        payload: {
+          installationId, currentLeaseId: lease.leaseId, currentLeaseSequence: lease.sequence, challengeId, clientVersion,
+          usage: { users: 1, seats: 2 },
+          signature: sign(renewalPayload({
+            challengeId, nonce, installationId, currentLeaseId: lease.leaseId, currentLeaseSequence: lease.sequence, clientVersion,
+            usage: { users: 1 },
+          })),
+        },
+      });
+
+      expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+      await expectNothingWritten(lease);
     });
 
     it('/v1/heartbeats should answer 400 to a timestamp longer than 35 characters', async () => {
