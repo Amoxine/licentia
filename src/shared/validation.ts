@@ -7,4 +7,9 @@ export const text = (max: number, min = 1) =>
     .refine((s) => !s.includes('\u0000'), 'Must not contain NUL characters.')
     .refine((s) => s.isWellFormed(), 'Must not contain unpaired surrogates.');
 
+// Printable ASCII only (0x20-0x7E, so no NUL, control characters or newlines): for every field that enters a signed
+// payload, whose fields are joined with '\n' (src/shared/signing-payloads.ts).
+export const asciiText = (max: number, min = 1) =>
+  z.string().min(min).max(max).regex(/^[\x20-\x7E]*$/, 'Must be printable ASCII.');
+
 export const int = (min: number, max: number) => z.number().int().min(min).max(max);
