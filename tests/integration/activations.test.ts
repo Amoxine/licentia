@@ -60,6 +60,7 @@ describe('Activations Integration Tests', () => {
     await prisma.license.deleteMany({});
     await prisma.customer.deleteMany({});
     await prisma.product.deleteMany({});
+    await prisma.authorityState.deleteMany({});
 
     // Seed test customer
     const customer = await prisma.customer.create({

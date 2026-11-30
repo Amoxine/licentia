@@ -16,6 +16,8 @@ describe('Authority recovery mode', () => {
 
   afterAll(async () => {
     unstubHydra();
+    // Recovery mode left on downgrades guarded refusals in every later test file.
+    await prisma.authorityState.deleteMany({});
     await prisma.$disconnect();
     await app.close();
   });
