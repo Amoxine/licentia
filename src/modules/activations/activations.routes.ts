@@ -345,18 +345,26 @@ export async function activationsRoutes(fastify: FastifyInstance) {
 
         // Replacing a lease that has not expired yet: another machine may still be running with this installationId
         if (replaced && replaced.expiresAt > now) {
-          await recordSignal(tx, fastify.metrics, {
+          const duplicateSignal = {
             licenseId: license.id,
             installationId: inst.id,
-            type: 'DUPLICATE_CONCURRENT_INSTALLATION',
-            severity: 'WARNING',
+            type: 'DUPLICATE_CONCURRENT_INSTALLATION' as const,
+            severity: 'WARNING' as const,
             metadata: {
               installationCode: installationId,
               previousSequence: replaced.sequence,
               replacedLeaseExpiresAt: replaced.expiresAt.toISOString(),
             },
-          }, {});
-          await flagRepeatedSignals(tx, fastify.metrics, license.id, inst.id);
+          };
+          await recordSignal(tx, fastify.metrics, duplicateSignal, {});
+          const justFlagged = await flagRepeatedSignals(tx, fastify.metrics, license.id, inst.id);
+          if (justFlagged) {
+            // Abort before any lease is issued. This rolls back the signal/flag writes above along with
+            // everything else in this transaction, so the catch block below redoes them for real, outside
+            // it, once it has rolled back — the backstop's own writes must survive even though this
+            // activation does not.
+            throw Object.assign(new Error('INSTALLATION_FLAGGED_SUSPICIOUS'), { duplicateSignal });
+          }
         }
 
         // Clean up older leases for this installation to prevent unique constraint conflicts on reactivation
@@ -440,6 +448,21 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         return reply.status(400).send({
           code: 'LICENSE_INSTALLATION_KEY_MISMATCH',
           message: 'Installation key does not match the registered key.',
+        });
+      }
+      if (err.message === 'INSTALLATION_FLAGGED_SUSPICIOUS') {
+        await recordSignal(prisma, fastify.metrics, err.duplicateSignal, {});
+        await flagRepeatedSignals(prisma, fastify.metrics, license.id, err.duplicateSignal.installationId);
+        await recordSignal(prisma, fastify.metrics, {
+          licenseId: license.id,
+          installationId: err.duplicateSignal.installationId,
+          type: 'DEACTIVATED_INSTALLATION_USAGE',
+          severity: 'CRITICAL',
+          metadata: { installationCode: installationId, status: 'SUSPICIOUS', via: 'activation' },
+        }, { activationFailure: 'DEACTIVATED_INSTALLATION_USAGE', fraud: 'DEACTIVATED_INSTALLATION_USAGE' });
+        return reply.status(400).send({
+          code: 'DEACTIVATED_INSTALLATION_USAGE',
+          message: 'Installation is not active. Contact the vendor.',
         });
       }
       if (err.message === 'LICENSE_ACTIVATION_LIMIT_REACHED') {

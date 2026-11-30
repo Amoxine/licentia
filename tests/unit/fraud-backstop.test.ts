@@ -25,15 +25,15 @@ function fakes(eventCount: number, currentStatus: 'ACTIVE' | 'BLOCKED' | 'DEACTI
 }
 
 describe('flagRepeatedSignals', () => {
-  it('does nothing below the threshold', async () => {
+  it('does nothing below the threshold, and reports no new flag', async () => {
     const { calls, db, metrics } = fakes(THRESHOLD - 1);
-    await flagRepeatedSignals(db, metrics, 'lic_1', 'inst_1');
+    expect(await flagRepeatedSignals(db, metrics, 'lic_1', 'inst_1')).toBe(false);
     expect(calls.map((c) => c[0])).toEqual(['count']);
   });
 
-  it('flags an ACTIVE installation SUSPICIOUS and records the event once the threshold is reached', async () => {
+  it('flags an ACTIVE installation SUSPICIOUS, records the event once the threshold is reached, and reports the new flag', async () => {
     const { calls, db, metrics } = fakes(THRESHOLD);
-    await flagRepeatedSignals(db, metrics, 'lic_1', 'inst_1');
+    expect(await flagRepeatedSignals(db, metrics, 'lic_1', 'inst_1')).toBe(true);
     expect(calls.map((c) => c[0])).toEqual(['count', 'updateMany', 'event']);
     expect(calls[1][1]).toMatchObject({ where: { id: 'inst_1', status: 'ACTIVE' }, data: { status: 'SUSPICIOUS' } });
     expect(calls[2][1]).toMatchObject({
@@ -44,17 +44,17 @@ describe('flagRepeatedSignals', () => {
   });
 
   it.each(['BLOCKED', 'DEACTIVATED', 'SUSPICIOUS'] as const)(
-    'never downgrades or re-flags a %s installation, even above the threshold',
+    'never downgrades or re-flags a %s installation, even above the threshold, and reports no new flag',
     async (status) => {
       const { calls, db, metrics } = fakes(THRESHOLD, status);
-      await flagRepeatedSignals(db, metrics, 'lic_1', 'inst_1');
+      expect(await flagRepeatedSignals(db, metrics, 'lic_1', 'inst_1')).toBe(false);
       expect(calls.map((c) => c[0])).toEqual(['count', 'updateMany']);
     },
   );
 
   it('counts above the threshold too (not just the exact boundary)', async () => {
     const { calls, db, metrics } = fakes(THRESHOLD + 10);
-    await flagRepeatedSignals(db, metrics, 'lic_1', 'inst_1');
+    expect(await flagRepeatedSignals(db, metrics, 'lic_1', 'inst_1')).toBe(true);
     expect(calls.map((c) => c[0])).toEqual(['count', 'updateMany', 'event']);
   });
 });

@@ -1239,6 +1239,32 @@ describe('Activations Integration Tests', () => {
           expect((await prisma.licenseLease.findMany()).map((l) => l.sequence)).toEqual([expected]);
         });
 
+        it('should refuse the activation that trips the repeated-signal backstop, flag the installation SUSPICIOUS, and keep it that way', async () => {
+          const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+          const seeded = await seedInstallation(license.id, 'ACTIVE');
+
+          // Each re-activation of a still-live lease records one DUPLICATE_CONCURRENT_INSTALLATION signal;
+          // 14 succeed as ordinary reactivations, and the 15th hits the threshold.
+          const responses: number[] = [];
+          for (let i = 0; i < 15; i += 1) {
+            responses.push((await activate(licenseKey)).statusCode);
+          }
+
+          expect(responses.slice(0, 14)).toEqual(Array(14).fill(200));
+          expect(responses[14]).toBe(400);
+
+          const installation = await prisma.installation.findUniqueOrThrow({ where: { id: seeded.id } });
+          expect(installation.status).toBe('SUSPICIOUS');
+
+          expect(await duplicateEvents()).toHaveLength(15);
+          expect(await prisma.licenseEvent.count({ where: { type: 'INSTALLATION_FLAGGED_SUSPICIOUS' } })).toBe(1);
+
+          // No lease was issued for the refused activation: only the 14 successful ones left one behind.
+          expect(await prisma.licenseLease.count({ where: { installationId: seeded.id } })).toBe(1);
+          expect((await prisma.licenseLease.findFirstOrThrow({ where: { installationId: seeded.id } })).sequence)
+            .toBe(7 + 14);
+        }, RACE_TIMEOUT);
+
         it('should give 10 concurrent re-activations distinct, increasing sequences', async () => {
           const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
           const seeded = await seedInstallation(license.id, 'ACTIVE');
