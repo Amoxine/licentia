@@ -37,6 +37,7 @@ const ROUTES: [Method, string, string][] = [
   ['POST', '/v1/admin/licenses/:id/resume', 'license.license.suspend'],
   ['POST', '/v1/admin/licenses/:id/revoke', 'license.license.revoke'],
   ['POST', '/v1/admin/licenses/:id/extend', 'license.license.update'],
+  ['PATCH', '/v1/admin/licenses/:id/enforcement-level', 'license.license.enforce'],
   ['GET', '/v1/admin/licenses/:id/installations', 'license.installation.read'],
   ['POST', '/v1/admin/installations/:id/deactivate', 'license.installation.manage'],
   ['POST', '/v1/admin/installations/:id/reactivate', 'license.installation.manage'],
@@ -56,13 +57,15 @@ const ALL = [
   'license.license.update',
   'license.license.suspend',
   'license.license.revoke',
+  'license.license.enforce',
   'license.installation.read',
   'license.installation.manage',
   'license.installation.unblock',
   'license.event.read',
 ];
 const READS = ALL.filter((p) => p.endsWith('.read'));
-const NO_REVOKE = ALL.filter((p) => p !== 'license.license.revoke');
+// LICENSE_ADMIN: everything except revoke and enforce (SUPER_ADMIN only, decision D1/plan Option set 2C).
+const NO_REVOKE = ALL.filter((p) => p !== 'license.license.revoke' && p !== 'license.license.enforce');
 const SUPPORT = [...READS, 'license.installation.manage'];
 
 // What each stub token may do (plan D1). Tokens with no identity or no known role may do nothing.
@@ -410,6 +413,10 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'extend license', token: 'test-admin', method: 'POST', url: (s) => `/v1/admin/licenses/${s.license.id}/extend`,
     payload: () => ({ validUntil: new Date(Date.now() + 90 * DAY).toISOString() }), event: 'LICENSE_EXTENDED', state: licenseRow,
+  },
+  {
+    name: 'set license enforcement level', token: 'test-super-admin', method: 'PATCH', url: (s) => `/v1/admin/licenses/${s.license.id}/enforcement-level`,
+    payload: () => ({ enforcementLevel: 'readonly' }), event: 'LICENSE_ENFORCEMENT_LEVEL_CHANGED', state: licenseRow,
   },
   {
     name: 'deactivate installation', token: 'test-admin', method: 'POST', url: (s) => `/v1/admin/installations/${s.installation.id}/deactivate`,
@@ -790,6 +797,13 @@ describe('admin input validation', () => {
   it('extend rejects a validUntil that is not in the future', async () => {
     const response = await call('test-admin', 'POST', `/v1/admin/licenses/${s.license.id}/extend`, { validUntil: iso(-DAY) });
     expect(response.statusCode).toBe(400);
+  });
+
+  it('enforcement-level rejects a value outside report/readonly/full', async () => {
+    const response = await call('test-super-admin', 'PATCH', `/v1/admin/licenses/${s.license.id}/enforcement-level`, { enforcementLevel: 'enforce' });
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(response.body).code).toBe('BAD_REQUEST');
+    expect((await prisma.license.findUniqueOrThrow({ where: { id: s.license.id } })).enforcementLevel).toBe('report');
   });
 
   it('revoke rejects a reason over 500 characters', async () => {

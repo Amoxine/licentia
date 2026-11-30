@@ -1,5 +1,5 @@
 import { FastifyInstance } from 'fastify';
-import { CustomerStatus, Installation } from '@prisma/client';
+import { CustomerStatus, EnforcementLevel, Installation } from '@prisma/client';
 import { z } from 'zod';
 import * as crypto from 'crypto';
 import { env } from '../../config/env';
@@ -236,7 +236,10 @@ export async function activationsRoutes(fastify: FastifyInstance) {
 
     // Setup signed lease metadata
     const leaseId = `les_${crypto.randomBytes(16).toString('hex')}`;
-    let issuedUnderLock: { sequence: number; locked: { validUntil: Date; offlineGraceHours: number } };
+    let issuedUnderLock: {
+      sequence: number;
+      locked: { validUntil: Date; offlineGraceHours: number; enforcementLevel: EnforcementLevel };
+    };
 
     try {
       issuedUnderLock = await prisma.$transaction(async (tx) => {
@@ -251,7 +254,10 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         // commit while this waits for them. Re-check on the locked rows so the committed change wins.
         const locked = await tx.license.findUniqueOrThrow({
           where: { id: license.id },
-          select: { status: true, validFrom: true, validUntil: true, activationLimit: true, offlineGraceHours: true },
+          select: {
+            status: true, validFrom: true, validUntil: true, activationLimit: true, offlineGraceHours: true,
+            enforcementLevel: true,
+          },
         });
         const unusableNow = licenseUnusableReason(locked, now, customer.status);
         if (unusableNow) {

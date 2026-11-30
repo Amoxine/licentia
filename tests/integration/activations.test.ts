@@ -1003,6 +1003,7 @@ describe('Activations Integration Tests', () => {
         const iat = jose.decodeJwt(JSON.parse(response.body).lease).iat!;
         const claims = await expectLeaseExpiry(response, iat + 24 * 3600);
         expect(claims.offlineGraceHours).toBe(72);
+        expect(claims.enforcementLevel).toBe('report'); // default
         expect(jose.decodeProtectedHeader(JSON.parse(response.body).lease)).toEqual({ alg: 'EdDSA', kid: expect.stringMatching(/^[0-9a-f]{16}$/) });
       });
 
@@ -1036,6 +1037,25 @@ describe('Activations Integration Tests', () => {
         const exp = 'validUntil' in data ? Math.floor(data.validUntil.getTime() / 1000) : iat + 24 * 3600;
         const claims = await expectLeaseExpiry(response, exp);
         expect(claims.offlineGraceHours).toBe(grace);
+      }, RACE_TIMEOUT);
+
+      // enforcementLevel is a sticky vendor claim, not an expiry/grace term, but it is read under the same lock:
+      // an admin flip mid-activation must land in the issued lease, not the pre-lock value.
+      it('should sign enforcementLevel as read under the license lock', async () => {
+        const { key: licenseKey, license } = await createTestLicense('ACTIVE', 2);
+
+        const { pending } = await prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM "licenses" WHERE id = ${license.id} FOR UPDATE`;
+          const pending = activate(licenseKey);
+          await waitForLockWait();
+          await tx.license.update({ where: { id: license.id }, data: { enforcementLevel: 'full' } });
+          return { pending };
+        });
+        const response = await pending;
+
+        expect(response.statusCode).toBe(200);
+        const claims = jose.decodeJwt(JSON.parse(response.body).lease);
+        expect(claims.enforcementLevel).toBe('full');
       }, RACE_TIMEOUT);
 
       // A license with less than a minute left is refused as expired, before any slot, installation or lease is written.

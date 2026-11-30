@@ -9,7 +9,7 @@ const MAX_GRACE_HOURS = 720;
 
 // validUntil and offlineGraceHours must come from the license row read under the license lock: an admin can change
 // them while an activation or renewal waits for it.
-type LeaseLicense = Pick<License, 'id' | 'edition' | 'validUntil' | 'offlineGraceHours'> & {
+type LeaseLicense = Pick<License, 'id' | 'edition' | 'validUntil' | 'offlineGraceHours' | 'enforcementLevel'> & {
   customer: Pick<Customer, 'code'>;
   product: Pick<Product, 'code'>;
   entitlements: Pick<LicenseEntitlement, 'feature' | 'enabled'>[];
@@ -62,6 +62,7 @@ export async function issueLease(
     entitlements,
     limits,
     offlineGraceHours: graceHours,
+    enforcementLevel: license.enforcementLevel,
     sequence: lease.sequence,
     iat,
     nbf: iat,

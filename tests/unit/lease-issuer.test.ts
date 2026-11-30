@@ -9,6 +9,7 @@ const license = {
   edition: 'ENTERPRISE' as const,
   validUntil: new Date('2027-01-01T00:00:00.000Z'),
   offlineGraceHours: 72,
+  enforcementLevel: 'report' as const,
   customer: { code: 'CUST-1' },
   product: { code: 'qbus-platform' },
   entitlements: [
@@ -55,7 +56,8 @@ describe('issueLease', () => {
     const payload = jose.decodeJwt(issued.lease);
     expect(Object.keys(payload)).toEqual([
       'iss', 'aud', 'sub', 'jti', 'customerId', 'productCode', 'edition', 'installationId',
-      'installationKeyThumbprint', 'entitlements', 'limits', 'offlineGraceHours', 'sequence', 'iat', 'nbf', 'exp',
+      'installationKeyThumbprint', 'entitlements', 'limits', 'offlineGraceHours', 'enforcementLevel', 'sequence',
+      'iat', 'nbf', 'exp',
     ]);
     expect(payload).toEqual({
       iss: 'https://licentia.example',
@@ -70,6 +72,7 @@ describe('issueLease', () => {
       entitlements: { fleet: true, billing: false },
       limits: { max_users: 50, max_tenants: 3 },
       offlineGraceHours: 72,
+      enforcementLevel: 'report',
       sequence: 7,
       iat: 1780308000,
       nbf: 1780308000,
@@ -81,6 +84,18 @@ describe('issueLease', () => {
       alg: 'EdDSA',
       kid: crypto.createHash('sha256').update(spki).digest('hex').slice(0, 16),
     });
+  });
+
+  it('signs enforcementLevel as a top-level claim, sibling to offlineGraceHours, never inside entitlements', async () => {
+    const now = new Date('2026-06-01T10:00:00.500Z');
+    const issued = await issueLease(
+      { ...license, enforcementLevel: 'readonly' },
+      { leaseId: 'les_enf', installationId: 'inst-1', thumbprint: 'sha256:00', sequence: 0, now },
+    );
+
+    const payload = jose.decodeJwt(issued.lease);
+    expect(payload.enforcementLevel).toBe('readonly');
+    expect(payload.entitlements).toEqual({ fleet: true, billing: false });
   });
 
   it('caps exp (and leaseExpiresAt) at the license validUntil, leaving no grace past it', async () => {

@@ -51,6 +51,9 @@ model License {
 
   activationLimit   Int           @default(1)
   offlineGraceHours Int           @default(72)
+  // Sticky lease claim read into the signed lease as a top-level sibling of offlineGraceHours (never inside
+  // entitlements, which is boolean-typed). Settable only via license.license.enforce (SUPER_ADMIN).
+  enforcementLevel  EnforcementLevel @default(report)
 
   suspendedAt       DateTime?
   revokedAt         DateTime?
@@ -212,4 +215,12 @@ enum EventSeverity {
   INFO
   WARNING
   CRITICAL
+}
+
+// The sticky enforcementLevel lease claim (plan Option set 2C). Lowercase to match the wire value signed into the
+// lease, not this schema's other (uppercase) enums.
+enum EnforcementLevel {
+  report
+  readonly
+  full
 }

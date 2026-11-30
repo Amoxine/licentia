@@ -1004,6 +1004,7 @@ Example claims:
   },
 
   "offlineGraceHours": 72,
+  "enforcementLevel": "report",
 
   "sequence": 42,
   "iat": 1784196000,
@@ -1027,13 +1028,14 @@ Rules (all times are whole seconds from one clock reading):
 - A license with less than 60 seconds left is refused as `LICENSE_EXPIRED`; no lease is issued.
 - `nextRefreshAt` (response) = min(`iat` + `LICENSE_RENEWAL_INTERVAL_MINUTES`, `exp` − ⌈(`exp` − `iat`) / 10⌉), never before `iat`: renew after the interval, or earlier while a tenth of the lease is left.
 - `offlineGraceHours` = min(the license's offline grace, the whole hours from `exp` to `validUntil`), so `exp` + grace never passes `validUntil`. It and `validUntil` are read under the license row lock at issue time, so an admin change committed while the request waited is what the lease carries.
+- `enforcementLevel` is a **top-level claim, sibling to `offlineGraceHours`** — never inside `entitlements`, which is boolean-typed (a string value there would be rejected by a spec-conformant verifier). It carries the license's `enforcementLevel` column (`'report' | 'readonly' | 'full'`, default `'report'`), read under the same license row lock. licentia only emits this claim; it is the sticky vendor-set ceiling a `qbus-server` guard applies to its own computed operational state — licentia itself never computes or acts on an operational state from it.
 
 ## Verifying a lease (qbus-server)
 
 - Accept `alg` `EdDSA` only.
 - Pick the key by `kid` among the authority public keys pinned locally (shipped with the release or configured by path); never fetch keys from the network. A missing or unknown `kid` on a lease just received from the service: keep the current lease, alert "authority key not trusted", and treat the response as a temporary failure (never `BLOCKED`). On a stored lease (for example at startup), the lease is invalid: try one renewal before treating the installation as `BLOCKED` (the authority key may have been rotated, §9).
 - `iss` must equal the configured issuer exactly; `aud` must contain the configured audience.
-- Require every claim listed above with its type (strings, booleans in `entitlements`, integers in `limits`, `offlineGraceHours`, `sequence`, `iat`, `nbf`, `exp`); ignore claims you do not know. `installationId` and `installationKeyThumbprint` must match the local identity.
+- Require every claim listed above with its type (strings, booleans in `entitlements`, integers in `limits`, `offlineGraceHours`, `enforcementLevel`, `sequence`, `iat`, `nbf`, `exp`); ignore claims you do not know. `installationId` and `installationKeyThumbprint` must match the local identity.
 - Clocks: verify with a clock tolerance of at least `HEARTBEAT_MAX_SKEW_SECONDS` (300 s). Most JWT libraries, `jose`'s `jwtVerify` included, enforce `nbf` and `exp` whenever they are present, so a verifier without tolerance rejects a lease issued by a server whose clock runs slightly ahead. A freshly received lease that fails `nbf`, `iat` or `exp` means the local clock is wrong: alert and fix NTP. It is never "signature invalid" and never `BLOCKED`.
 - Renewal timing: renew at min(`nextRefreshAt`, `exp` − 10% of the lease), with a small random jitter so a fleet does not renew in step.
 - Persist a lease-sequence high-water mark per `installationId` and accept only a lease with a strictly higher `sequence` (it continues across re-activation).
@@ -1625,6 +1627,7 @@ POST   /v1/admin/licenses/:id/suspend
 POST   /v1/admin/licenses/:id/resume
 POST   /v1/admin/licenses/:id/revoke
 POST   /v1/admin/licenses/:id/extend
+PATCH  /v1/admin/licenses/:id/enforcement-level
 
 GET    /v1/admin/licenses/:id/installations
 
@@ -1677,6 +1680,7 @@ license.license.create
 license.license.update
 license.license.suspend
 license.license.revoke
+license.license.enforce
 license.installation.read
 license.installation.manage
 license.installation.unblock
@@ -1688,11 +1692,13 @@ Role → permissions:
 | Role | Permissions |
 |---|---|
 | `LICENSE_SUPER_ADMIN` | all |
-| `LICENSE_ADMIN` | all except `license.license.revoke` |
+| `LICENSE_ADMIN` | all except `license.license.revoke` and `license.license.enforce` |
 | `LICENSE_SUPPORT` | all `*.read` + `license.installation.manage` |
 | `LICENSE_AUDITOR` | all `*.read` |
 
 Unblocking an installation (reactivate from BLOCKED/SUSPICIOUS, deactivate from BLOCKED/SUSPICIOUS) additionally requires `license.installation.unblock` (`LICENSE_SUPER_ADMIN`, `LICENSE_ADMIN`).
+
+`PATCH /v1/admin/licenses/:id/enforcement-level` sets the license's sticky `enforcementLevel` claim (`'report' | 'readonly' | 'full'`) and requires `license.license.enforce` (`LICENSE_SUPER_ADMIN` only) — never the general `license.license.update`, so an ordinary `LICENSE_ADMIN` cannot quietly raise a customer's enforcement. It is a dedicated route, not an extension of the general `PATCH /v1/admin/licenses/:id`, because each admin route carries exactly one permission.
 
 All administration actions must be audited.
 

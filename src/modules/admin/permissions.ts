@@ -9,6 +9,9 @@ export const PERMISSIONS = [
   'license.license.update',
   'license.license.suspend',
   'license.license.revoke',
+  // Sets the sticky enforcementLevel lease claim. Kept out of license.license.update so an ordinary admin
+  // (LICENSE_ADMIN) cannot quietly raise a customer's enforcement.
+  'license.license.enforce',
   'license.installation.read',
   'license.installation.manage',
   // On top of installation.manage: move an installation out of BLOCKED/SUSPICIOUS, by reactivating it or by
@@ -24,7 +27,7 @@ const READS = PERMISSIONS.filter((p) => p.endsWith('.read'));
 // Role -> permissions (plan decision D1). A Map, so only an exact role-name string ever matches.
 export const ROLE_PERMISSIONS = new Map<unknown, readonly Permission[]>([
   ['LICENSE_SUPER_ADMIN', PERMISSIONS],
-  ['LICENSE_ADMIN', PERMISSIONS.filter((p) => p !== 'license.license.revoke')],
+  ['LICENSE_ADMIN', PERMISSIONS.filter((p) => p !== 'license.license.revoke' && p !== 'license.license.enforce')],
   ['LICENSE_SUPPORT', [...READS, 'license.installation.manage']],
   ['LICENSE_AUDITOR', READS],
 ]);

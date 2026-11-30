@@ -263,6 +263,10 @@ const revokeLicenseSchema = z.object({
   reason: text(500, 0).optional(),
 });
 
+const enforcementLevelSchema = z.object({
+  enforcementLevel: z.enum(['report', 'readonly', 'full']),
+});
+
 const eventsQuery = pageQuery.extend({
   licenseId: text(64).optional(),
   installationId: text(64).optional(),
@@ -618,6 +622,25 @@ export async function adminRoutes(fastify: FastifyInstance) {
           previousValidUntil: license.validUntil.toISOString(),
           newValidUntil: validUntil,
         },
+      });
+      return updated;
+    });
+  });
+
+  // The sticky enforcementLevel lease claim (plan Option set 2C): license.license.enforce, never the general
+  // license.license.update, so an ordinary LICENSE_ADMIN cannot quietly raise a customer's enforcement.
+  fastify.patch('/v1/admin/licenses/:id/enforcement-level', { config: { permission: 'license.license.enforce' } }, async (request) => {
+    const { id } = parse(idParam, request.params);
+    const { enforcementLevel } = parse(enforcementLevelSchema, request.body);
+
+    return prisma.$transaction(async (tx) => {
+      const license = await lockLicense(tx, id);
+      const updated = await tx.license.update({ where: { id }, data: { enforcementLevel } });
+      await audit(tx, request, {
+        licenseId: id,
+        type: 'LICENSE_ENFORCEMENT_LEVEL_CHANGED',
+        severity: 'WARNING',
+        metadata: { previous: license.enforcementLevel, enforcementLevel },
       });
       return updated;
     });

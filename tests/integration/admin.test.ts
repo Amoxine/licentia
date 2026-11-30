@@ -240,6 +240,7 @@ describe('Vendor Administration Integration Tests', () => {
       expect(detail.edition).toBe('ENTERPRISE');
       expect(detail.entitlements.length).toBe(2);
       expect(detail.limits.length).toBe(2);
+      expect(detail.enforcementLevel).toBe('report'); // default
 
       // 3. Update license parameters
       const patchRes = await app.inject({
@@ -255,6 +256,21 @@ describe('Vendor Administration Integration Tests', () => {
       const patched = JSON.parse(patchRes.body);
       expect(patched.activationLimit).toBe(10);
       expect(patched.offlineGraceHours).toBe(96);
+
+      // 3b. Set enforcement level (dedicated license.license.enforce route, not the general PATCH above)
+      const enforceRes = await app.inject({
+        method: 'PATCH',
+        url: `/v1/admin/licenses/${license.id}/enforcement-level`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { enforcementLevel: 'full' },
+      });
+      expect(enforceRes.statusCode).toBe(200);
+      expect(JSON.parse(enforceRes.body).enforcementLevel).toBe('full');
+      const enforceEvents = await prisma.licenseEvent.findMany({
+        where: { licenseId: license.id, type: 'LICENSE_ENFORCEMENT_LEVEL_CHANGED' }
+      });
+      expect(enforceEvents).toHaveLength(1);
+      expect(enforceEvents[0].metadata).toEqual({ previous: 'report', enforcementLevel: 'full' });
 
       // 4. Suspend License
       const suspendRes = await app.inject({

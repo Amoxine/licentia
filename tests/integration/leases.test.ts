@@ -728,6 +728,26 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       expect((await prisma.licenseLease.findUniqueOrThrow({ where: { leaseId: claims.jti! } })).expiresAt.getTime()).toBe(exp * 1000);
     }, RACE_TIMEOUT);
 
+    // enforcementLevel is a sticky vendor claim, not an expiry/grace term, but it is read under the same lock: an
+    // admin flip mid-renewal must land in the issued lease, not the pre-lock value.
+    it('should sign enforcementLevel as read under the license lock', async () => {
+      const { license } = await createTestLicense('ACTIVE');
+      const { lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 5);
+      const send = await prepareRenewal(lease);
+
+      const { pending } = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "licenses" WHERE id = ${license.id} FOR UPDATE`;
+        const pending = send();
+        await waitForLockWait();
+        await tx.license.update({ where: { id: license.id }, data: { enforcementLevel: 'full' } });
+        return { pending };
+      });
+      const response = await pending;
+
+      expect(response.statusCode).toBe(200);
+      expect(jose.decodeJwt(JSON.parse(response.body).lease).enforcementLevel).toBe('full');
+    }, RACE_TIMEOUT);
+
     // Less than a minute left: refused as expired, the current lease stays. Prepared first (the challenge endpoint
     // refuses such a license too); server time frozen at a whole second so the time left is exact.
     it.each([
@@ -782,7 +802,7 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       expect(response.statusCode).toBe(200);
       const claims = jose.decodeJwt(JSON.parse(response.body).lease);
       expect(claims.exp! - claims.iat!).toBe(24 * 3600);
-      expect(claims).toMatchObject({ nbf: claims.iat, offlineGraceHours: 72 });
+      expect(claims).toMatchObject({ nbf: claims.iat, offlineGraceHours: 72, enforcementLevel: 'report' });
     });
 
     it('should report the status read under the lock in a DEACTIVATED_INSTALLATION_USAGE refusal', async () => {

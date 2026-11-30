@@ -1,5 +1,5 @@
 import { FastifyInstance } from 'fastify';
-import { CustomerStatus, Installation, License, LicenseLease, Prisma } from '@prisma/client';
+import { CustomerStatus, EnforcementLevel, Installation, License, LicenseLease, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import * as crypto from 'crypto';
 import { env } from '../../config/env';
@@ -365,7 +365,7 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     const newLeaseId = `les_${crypto.randomBytes(16).toString('hex')}`;
 
     // DB updates in transaction with row locking
-    let lockedTerms: { validUntil: Date; offlineGraceHours: number };
+    let lockedTerms: { validUntil: Date; offlineGraceHours: number; enforcementLevel: EnforcementLevel };
     try {
       lockedTerms = await prisma.$transaction(async (tx) => {
         await tx.$queryRawUnsafe(`SELECT id FROM "licenses" WHERE id = $1 FOR UPDATE`, license.id);
@@ -378,7 +378,7 @@ export async function leasesRoutes(fastify: FastifyInstance) {
         // only its activity columns (lastSeenAt, lastIpHash, lastVersion, lastUsage), which nothing here reads.
         const lockedLicense = await tx.license.findUniqueOrThrow({
           where: { id: license.id },
-          select: { status: true, validFrom: true, validUntil: true, offlineGraceHours: true },
+          select: { status: true, validFrom: true, validUntil: true, offlineGraceHours: true, enforcementLevel: true },
         });
         const lockedInstallation = await tx.installation.findUniqueOrThrow({
           where: { id: installation.id },
