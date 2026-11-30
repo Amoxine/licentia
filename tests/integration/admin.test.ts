@@ -1,16 +1,18 @@
-import '../unit/setup-env';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { stubHydra, unstubHydra, lastIntrospectInit, lastIntrospectUrl } from '../support/hydra-stub';
 import { app } from '../../src/app';
 import { prisma } from '../../src/shared/infrastructure/database/prisma';
 
 describe('Vendor Administration Integration Tests', () => {
-  const adminToken = 'mock-admin-token';
+  const adminToken = 'test-super-admin';
 
   beforeAll(async () => {
+    stubHydra();
     await app.ready();
   });
 
   afterAll(async () => {
+    unstubHydra();
     await prisma.$disconnect();
     await app.close();
   });
@@ -49,6 +51,48 @@ describe('Vendor Administration Integration Tests', () => {
       });
 
       expect(response.statusCode).toBe(401);
+    });
+
+    it.each(['mock-admin-token', 'admin-token'])('should reject the former hardcoded token %s', async (token) => {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/customers',
+        headers: { authorization: `Bearer ${token}` },
+      });
+
+      expect(response.statusCode).toBe(401);
+      expect(JSON.parse(response.body).code).toBe('UNAUTHORIZED');
+    });
+
+    it('should introspect with a bounded, non-redirecting form POST', async () => {
+      await app.inject({
+        method: 'GET',
+        url: '/v1/admin/customers',
+        headers: { authorization: `Bearer ${adminToken}` },
+      });
+
+      // Hydra 2.x only answers under /admin; the legacy path 307-redirects, which the app refuses.
+      expect(lastIntrospectUrl()).toBe('http://hydra.test/admin/oauth2/introspect');
+      const init = lastIntrospectInit();
+      expect(init?.method).toBe('POST');
+      expect(new Headers(init?.headers).get('content-type')).toBe('application/x-www-form-urlencoded');
+      expect(new URLSearchParams(String(init?.body)).get('token')).toBe(adminToken);
+      expect(init?.redirect).toBe('error');
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it.each([
+      ['a refresh token Hydra reports as active', 'test-refresh-token'],
+      ['a truthy but non-boolean active flag', 'test-truthy-active'],
+    ])('should reject %s', async (_label, token) => {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/customers',
+        headers: { authorization: `Bearer ${token}` },
+      });
+
+      expect(response.statusCode).toBe(401);
+      expect(JSON.parse(response.body).code).toBe('UNAUTHORIZED');
     });
   });
 
@@ -196,6 +240,7 @@ describe('Vendor Administration Integration Tests', () => {
       expect(detail.edition).toBe('ENTERPRISE');
       expect(detail.entitlements.length).toBe(2);
       expect(detail.limits.length).toBe(2);
+      expect(detail.enforcementLevel).toBe('report'); // default
 
       // 3. Update license parameters
       const patchRes = await app.inject({
@@ -211,6 +256,21 @@ describe('Vendor Administration Integration Tests', () => {
       const patched = JSON.parse(patchRes.body);
       expect(patched.activationLimit).toBe(10);
       expect(patched.offlineGraceHours).toBe(96);
+
+      // 3b. Set enforcement level (dedicated license.license.enforce route, not the general PATCH above)
+      const enforceRes = await app.inject({
+        method: 'PATCH',
+        url: `/v1/admin/licenses/${license.id}/enforcement-level`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { enforcementLevel: 'full' },
+      });
+      expect(enforceRes.statusCode).toBe(200);
+      expect(JSON.parse(enforceRes.body).enforcementLevel).toBe('full');
+      const enforceEvents = await prisma.licenseEvent.findMany({
+        where: { licenseId: license.id, type: 'LICENSE_ENFORCEMENT_LEVEL_CHANGED' }
+      });
+      expect(enforceEvents).toHaveLength(1);
+      expect(enforceEvents[0].metadata).toEqual({ previous: 'report', enforcementLevel: 'full' });
 
       // 4. Suspend License
       const suspendRes = await app.inject({

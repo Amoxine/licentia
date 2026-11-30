@@ -1,0 +1,35 @@
+# Throwaway test stack (no env vars needed): `pnpm test:stack`
+services:
+  licentia-db-test:
+    image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:5440:5432"
+
+    environment:
+      POSTGRES_DB: licentia_test
+      POSTGRES_USER: licentia
+      POSTGRES_PASSWORD: test
+
+    tmpfs:
+      - /var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U licentia -d licentia_test"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  licentia-redis-test:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6391:6379"
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

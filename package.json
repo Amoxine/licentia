@@ -19,7 +19,8 @@
     "db:seed": "prisma db seed",
     "test-health": "node -e \"fetch('http://localhost:3010/health').then(r => r.text()).then(console.log)\"",
     "generate-keys": "bash scripts/generate-signing-keys.sh",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:stack": "docker compose -f docker-compose.test.yml up -d"
   },
   "dependencies": {
     "@fastify/rate-limit": "^10.2.2",

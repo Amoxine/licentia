@@ -7,6 +7,7 @@ import { rateLimitPlugin } from './plugins/rate-limit.plugin';
 import { activationsRoutes } from './modules/activations/activations.routes';
 import { leasesRoutes } from './modules/leases/leases.routes';
 import { adminRoutes } from './modules/admin/admin.routes';
+import { initAuthorityKeys } from './shared/infrastructure/crypto/ed25519.service';
 
 export const app = fastify({
   logger: {
@@ -14,6 +15,10 @@ export const app = fastify({
   }
 });
 
+// First: a missing, unreadable or mismatched signing key fails app.ready(), so the service never starts without it
+app.register(async () => {
+  await initAuthorityKeys();
+});
 app.register(redisPlugin);
 app.register(metricsPlugin);
 app.register(rateLimitPlugin);

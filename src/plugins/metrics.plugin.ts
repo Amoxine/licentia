@@ -36,6 +36,13 @@ export const licentiaRenewalFailureTotal = new Counter({
   registers: [registry],
 });
 
+export const licentiaHeartbeatFailureTotal = new Counter({
+  name: 'licentia_heartbeat_failure_total',
+  help: 'Total rejected heartbeats',
+  labelNames: ['reason'] as const,
+  registers: [registry],
+});
+
 export const licentiaActiveInstallations = new Gauge({
   name: 'licentia_active_installations',
   help: 'Number of active installations',
@@ -76,6 +83,7 @@ declare module 'fastify' {
       activationFailure(reason: string): void;
       renewalSuccess(productCode: string, edition: string): void;
       renewalFailure(reason: string): void;
+      heartbeatFailure(reason: string): void;
       recordFraud(type: string, severity: string): void;
     };
   }
@@ -94,6 +102,9 @@ export const metricsPlugin = fp(async (fastify: FastifyInstance) => {
     },
     renewalFailure(reason: string) {
       licentiaRenewalFailureTotal.inc({ reason });
+    },
+    heartbeatFailure(reason: string) {
+      licentiaHeartbeatFailureTotal.inc({ reason });
     },
     recordFraud(type: string, severity: string) {
       licentiaFraudSignalTotal.inc({ type, severity });

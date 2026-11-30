@@ -51,6 +51,9 @@ model License {
 
   activationLimit   Int           @default(1)
   offlineGraceHours Int           @default(72)
+  // Sticky lease claim read into the signed lease as a top-level sibling of offlineGraceHours (never inside
+  // entitlements, which is boolean-typed). Settable only via license.license.enforce (SUPER_ADMIN).
+  enforcementLevel  EnforcementLevel @default(report)
 
   suspendedAt       DateTime?
   revokedAt         DateTime?
@@ -119,6 +122,7 @@ model Installation {
   lastIpHash           String?
   lastVersion          String?
   lastLeaseSequence    Int                @default(0)
+  lastUsage            Json?
 
   deactivatedAt        DateTime?
 
@@ -165,6 +169,7 @@ model LicenseEvent {
   type            String
   severity        EventSeverity
   metadata        Json?
+  actor           String?
 
   license         License?      @relation(fields: [licenseId], references: [id])
   installation    Installation? @relation(fields: [installationId], references: [id])
@@ -177,7 +182,19 @@ model LicenseEvent {
   @@index([type])
   @@index([severity])
   @@index([occurredAt])
+  @@index([createdAt, id])
   @@map("license_events")
+}
+
+// Singleton (id is always 1): whether the authority is in post-restore recovery mode (plan pre-mortem 4).
+// restore.sh sets recoveryMode true right after restoring the database; an operator clears it manually
+// once any post-backup admin action (revoke, suspend, enforcementLevel change) has been re-applied.
+model AuthorityState {
+  id                Int       @id @default(1)
+  recoveryMode      Boolean   @default(false)
+  recoveryModeSetAt DateTime?
+
+  @@map("authority_state")
 }
 
 enum CustomerStatus {
@@ -209,4 +226,12 @@ enum EventSeverity {
   INFO
   WARNING
   CRITICAL
+}
+
+// The sticky enforcementLevel lease claim (plan Option set 2C). Lowercase to match the wire value signed into the
+// lease, not this schema's other (uppercase) enums.
+enum EnforcementLevel {
+  report
+  readonly
+  full
 }

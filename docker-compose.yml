@@ -14,9 +14,11 @@ services:
       DATABASE_URL: postgresql://licentia:${LICENTIA_DB_PASSWORD:-postgres}@licentia-db:5432/licentia
       REDIS_URL: redis://licentia-redis:6379
 
-      LICENSE_ISSUER: https://licentia.example
+      LICENSE_ISSUER: ${LICENSE_ISSUER:?set LICENSE_ISSUER to the public https URL of this service}
       LICENSE_AUDIENCE: qbus-server
-      LICENSE_PRODUCT_CODE: qbus-platform
+
+      HYDRA_ADMIN_URL: ${HYDRA_ADMIN_URL:?set HYDRA_ADMIN_URL}
+      HYDRA_AUDIENCE: ${HYDRA_AUDIENCE:?set HYDRA_AUDIENCE to the audience your admin tokens are issued for}
 
       LICENSE_SIGNING_PRIVATE_KEY_PATH: /run/secrets/license-private-key.pem
       LICENSE_SIGNING_PUBLIC_KEY_PATH: /run/secrets/license-public-key.pem
@@ -29,6 +31,10 @@ services:
       licentia-db:
         condition: service_healthy
 
+    # File secrets keep host ownership and the container runs as uid 1001, while
+    # scripts/generate-signing-keys.sh makes the private key mode 600 owned by the host user.
+    # Make it readable by uid 1001 (e.g. `sudo chown 1001 secrets/license-private-key.pem`)
+    # or the service refuses to start (EACCES on the private key).
     secrets:
       - license-private-key
       - license-public-key
