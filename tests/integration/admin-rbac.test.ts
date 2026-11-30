@@ -44,6 +44,8 @@ const ROUTES: [Method, string, string][] = [
   ['POST', '/v1/admin/installations/:id/block', 'license.installation.manage'],
   ['GET', '/v1/admin/events', 'license.event.read'],
   ['GET', '/v1/admin/fraud/signals', 'license.event.read'],
+  ['GET', '/v1/admin/authority/recovery-mode', 'license.authority.manage'],
+  ['POST', '/v1/admin/authority/recovery-mode/clear', 'license.authority.manage'],
 ];
 
 // The catalog: ARCHITECTURE.md §23 plus license.installation.unblock (decision D13).
@@ -62,10 +64,13 @@ const ALL = [
   'license.installation.manage',
   'license.installation.unblock',
   'license.event.read',
+  'license.authority.manage',
 ];
 const READS = ALL.filter((p) => p.endsWith('.read'));
-// LICENSE_ADMIN: everything except revoke and enforce (SUPER_ADMIN only, decision D1/plan Option set 2C).
-const NO_REVOKE = ALL.filter((p) => p !== 'license.license.revoke' && p !== 'license.license.enforce');
+// LICENSE_ADMIN: everything except revoke, enforce and authority.manage (SUPER_ADMIN only, decision D1/plan
+// Option set 2C / pre-mortem 4).
+const SUPER_ADMIN_ONLY = ['license.license.revoke', 'license.license.enforce', 'license.authority.manage'];
+const NO_REVOKE = ALL.filter((p) => !SUPER_ADMIN_ONLY.includes(p));
 const SUPPORT = [...READS, 'license.installation.manage'];
 
 // What each stub token may do (plan D1). Tokens with no identity or no known role may do nothing.
@@ -417,6 +422,10 @@ const MUTATIONS: Mutation[] = [
   {
     name: 'set license enforcement level', token: 'test-super-admin', method: 'PATCH', url: (s) => `/v1/admin/licenses/${s.license.id}/enforcement-level`,
     payload: () => ({ enforcementLevel: 'readonly' }), event: 'LICENSE_ENFORCEMENT_LEVEL_CHANGED', state: licenseRow,
+  },
+  {
+    name: 'clear authority recovery mode', token: 'test-super-admin', method: 'POST', url: () => '/v1/admin/authority/recovery-mode/clear',
+    event: 'AUTHORITY_RECOVERY_MODE_CLEARED', state: () => prisma.authorityState.findUnique({ where: { id: 1 } }),
   },
   {
     name: 'deactivate installation', token: 'test-admin', method: 'POST', url: (s) => `/v1/admin/installations/${s.installation.id}/deactivate`,

@@ -1042,7 +1042,6 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
     );
 
     it.each([
-      ['a REVOKED license', 'REVOKED', 'ACTIVE', undefined, 'LICENSE_REVOKED'],
       ['a SUSPENDED license', 'SUSPENDED', 'ACTIVE', undefined, 'LICENSE_SUSPENDED'],
       ['an EXPIRED license', 'EXPIRED', 'ACTIVE', undefined, 'LICENSE_EXPIRED'],
       ['a license past validUntil', 'ACTIVE', 'ACTIVE', { from: new Date(Date.now() - 864e5 * 10), until: new Date(Date.now() - 864e5) }, 'LICENSE_EXPIRED'],
@@ -1057,6 +1056,23 @@ describe('Lease Renewal & Heartbeat Integration Tests', () => {
       expect(response.statusCode).toBe(400);
       expect(JSON.parse(response.body).code).toBe(code);
       expect(await prisma.licenseEvent.count()).toBe(0);
+      expect((await installationRow()).lastSeenAt).toBeNull();
+    });
+
+    // Unlike the other unusable reasons above: REVOKED is the one §28 lists as a signal, recorded the
+    // same way activation and renewal already do.
+    it('should reject a heartbeat for a REVOKED license and record REVOKED_LICENSE_USAGE', async () => {
+      const { license } = await createTestLicense('REVOKED');
+      const { installation, lease } = await setupInstallationAndLease(license.id, 'ACTIVE', 10);
+
+      const response = await sendHeartbeat(heartbeatBody(lease));
+
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.body).code).toBe('LICENSE_REVOKED');
+      const events = await prisma.licenseEvent.findMany();
+      expect(events.map((e) => [e.type, e.severity, e.licenseId, e.installationId])).toEqual(
+        [['REVOKED_LICENSE_USAGE', 'CRITICAL', license.id, installation.id]]);
+      expect(events[0].metadata).toEqual({ installationCode: installationId, via: 'heartbeat' });
       expect((await installationRow()).lastSeenAt).toBeNull();
     });
 

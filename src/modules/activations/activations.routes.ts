@@ -8,6 +8,8 @@ import { hashLicenseKey, isSmallOrderEd25519, verifyInstallationSignature } from
 import { licenseUnusableReason } from '../licenses/license-guard';
 import { currentLeaseOf, issueLease, leaseExpiry } from '../leases/lease-issuer';
 import { recordSignal } from '../../shared/signals';
+import { flagRepeatedSignals } from '../../shared/fraud-backstop';
+import { recoveryAwareReply } from '../../shared/authority-state';
 import { activationPayload } from '../../shared/signing-payloads';
 import { asciiText, text } from '../../shared/validation';
 
@@ -211,26 +213,31 @@ export async function activationsRoutes(fastify: FastifyInstance) {
 
     if (!license) {
       fastify.metrics.activationFailure('LICENSE_KEY_INVALID');
-      return reply.status(400).send({
-        code: 'LICENSE_KEY_INVALID',
-        message: 'License key not found.',
-      });
+      const refusal = await recoveryAwareReply(prisma, { code: 'LICENSE_KEY_INVALID', message: 'License key not found.' });
+      return reply.status(refusal.status).send(refusal.body);
     }
 
     // Verify that the product code matches
     if (license.product.code !== challenge.productCode) {
       fastify.metrics.activationFailure('LICENSE_KEY_INVALID');
-      return reply.status(400).send({
-        code: 'LICENSE_KEY_INVALID',
-        message: 'License product code mismatch.',
-      });
+      const refusal = await recoveryAwareReply(prisma, { code: 'LICENSE_KEY_INVALID', message: 'License product code mismatch.' });
+      return reply.status(refusal.status).send(refusal.body);
     }
 
     // Verify status
     const now = new Date();
     const unusable = licenseUnusableReason(license, now, license.customer.status);
     if (unusable) {
-      fastify.metrics.activationFailure(unusable.code);
+      if (unusable.code === 'LICENSE_REVOKED') {
+        await recordSignal(prisma, fastify.metrics, {
+          licenseId: license.id,
+          type: 'REVOKED_LICENSE_USAGE',
+          severity: 'CRITICAL',
+          metadata: { installationCode: installationId, via: 'activation' },
+        }, { activationFailure: unusable.code, fraud: 'REVOKED_LICENSE_USAGE' });
+      } else {
+        fastify.metrics.activationFailure(unusable.code);
+      }
       return reply.status(400).send(unusable);
     }
 
@@ -349,6 +356,7 @@ export async function activationsRoutes(fastify: FastifyInstance) {
               replacedLeaseExpiresAt: replaced.expiresAt.toISOString(),
             },
           }, {});
+          await flagRepeatedSignals(tx, fastify.metrics, license.id, inst.id);
         }
 
         // Clean up older leases for this installation to prevent unique constraint conflicts on reactivation
@@ -389,7 +397,16 @@ export async function activationsRoutes(fastify: FastifyInstance) {
       });
     } catch (err: any) {
       if (err.message === 'LICENSE_UNUSABLE') {
-        fastify.metrics.activationFailure(err.unusable.code);
+        if (err.unusable.code === 'LICENSE_REVOKED') {
+          await recordSignal(prisma, fastify.metrics, {
+            licenseId: license.id,
+            type: 'REVOKED_LICENSE_USAGE',
+            severity: 'CRITICAL',
+            metadata: { installationCode: installationId, via: 'activation' },
+          }, { activationFailure: err.unusable.code, fraud: 'REVOKED_LICENSE_USAGE' });
+        } else {
+          fastify.metrics.activationFailure(err.unusable.code);
+        }
         return reply.status(400).send(err.unusable);
       }
       if (err.message === 'LICENSE_INSTALLATION_MISMATCH') {
@@ -426,7 +443,12 @@ export async function activationsRoutes(fastify: FastifyInstance) {
         });
       }
       if (err.message === 'LICENSE_ACTIVATION_LIMIT_REACHED') {
-        fastify.metrics.activationFailure('LICENSE_ACTIVATION_LIMIT_REACHED');
+        await recordSignal(prisma, fastify.metrics, {
+          licenseId: license.id,
+          type: 'LICENSE_ACTIVATION_LIMIT_REACHED',
+          severity: 'CRITICAL',
+          metadata: { installationCode: installationId, via: 'activation' },
+        }, { activationFailure: 'LICENSE_ACTIVATION_LIMIT_REACHED', fraud: 'LICENSE_ACTIVATION_LIMIT_REACHED' });
         return reply.status(400).send({
           code: 'LICENSE_ACTIVATION_LIMIT_REACHED',
           message: 'License activation limit has been reached.',

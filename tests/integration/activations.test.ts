@@ -370,7 +370,7 @@ describe('Activations Integration Tests', () => {
     });
 
     it('should reject with LICENSE_REVOKED if license is revoked', async () => {
-      const { key: licenseKey } = await createTestLicense('REVOKED');
+      const { key: licenseKey, license } = await createTestLicense('REVOKED');
 
       const challengeResponse = await app.inject({
         method: 'POST',
@@ -399,6 +399,9 @@ describe('Activations Integration Tests', () => {
       expect(response.statusCode).toBe(400);
       const body = JSON.parse(response.body);
       expect(body.code).toBe('LICENSE_REVOKED');
+      const events = await prisma.licenseEvent.findMany();
+      expect(events.map((e) => [e.type, e.severity, e.licenseId])).toEqual([['REVOKED_LICENSE_USAGE', 'CRITICAL', license.id]]);
+      expect(events[0].metadata).toEqual({ installationCode: installationId, via: 'activation' });
     });
 
     it('should reject with LICENSE_EXPIRED if license is expired by date', async () => {
@@ -477,6 +480,9 @@ describe('Activations Integration Tests', () => {
       expect(response.statusCode).toBe(400);
       const body = JSON.parse(response.body);
       expect(body.code).toBe('LICENSE_ACTIVATION_LIMIT_REACHED');
+      const events = await prisma.licenseEvent.findMany({ where: { type: 'LICENSE_ACTIVATION_LIMIT_REACHED' } });
+      expect(events.map((e) => [e.severity, e.licenseId])).toEqual([['CRITICAL', license.id]]);
+      expect(events[0].metadata).toEqual({ installationCode: installationId, via: 'activation' });
     });
 
     it('should reject with LICENSE_KEY_INVALID if product code does not match', async () => {
@@ -981,6 +987,12 @@ describe('Activations Integration Tests', () => {
         expect(await prisma.installation.count({ where: { installationCode: 'inst_test_queued' } })).toBe(0);
         expect(await prisma.licenseLease.count({ where: { leaseId: { not: 'les_seeded' } } })).toBe(0);
         expect(await prisma.licenseEvent.count({ where: { type: 'LICENSE_ACTIVATED' } })).toBe(0);
+        // Both signal types §28 requires: recorded here too (read under the lock), not only on the fast path
+        const signalType = code === 'LICENSE_REVOKED' ? 'REVOKED_LICENSE_USAGE'
+          : code === 'LICENSE_ACTIVATION_LIMIT_REACHED' ? 'LICENSE_ACTIVATION_LIMIT_REACHED' : undefined;
+        if (signalType) {
+          expect(await prisma.licenseEvent.count({ where: { type: signalType, severity: 'CRITICAL', licenseId: license.id } })).toBe(1);
+        }
       });
 
       // The signed lease, the response and the stored lease row agree on exp

@@ -700,4 +700,24 @@ export async function adminRoutes(fastify: FastifyInstance) {
     };
     return paginate(reply, parse(pageQuery, request.query), where, (args) => prisma.licenseEvent.findMany(args));
   });
+
+  // Post-restore recovery mode (plan pre-mortem 4): restore.sh sets this right after every restore.
+  fastify.get('/v1/admin/authority/recovery-mode', { config: { permission: 'license.authority.manage' } }, async () => {
+    const state = await prisma.authorityState.findUnique({ where: { id: 1 } });
+    return { recoveryMode: state?.recoveryMode ?? false, recoveryModeSetAt: state?.recoveryModeSetAt ?? null };
+  });
+
+  // Manual-only: intended once any post-backup admin action (revoke, suspend, enforcementLevel change)
+  // has been re-applied from an off-box audit-log copy, never automatically.
+  fastify.post('/v1/admin/authority/recovery-mode/clear', { config: { permission: 'license.authority.manage' } }, async (request) => {
+    return prisma.$transaction(async (tx) => {
+      const updated = await tx.authorityState.upsert({
+        where: { id: 1 },
+        create: { id: 1, recoveryMode: false },
+        update: { recoveryMode: false },
+      });
+      await audit(tx, request, { type: 'AUTHORITY_RECOVERY_MODE_CLEARED', severity: 'WARNING' });
+      return updated;
+    });
+  });
 }

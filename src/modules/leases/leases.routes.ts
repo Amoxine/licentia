@@ -8,6 +8,8 @@ import { verifyInstallationSignature } from '../../shared/infrastructure/crypto/
 import { licenseUnusableReason } from '../licenses/license-guard';
 import { currentLeaseOf, issueLease, leaseExpiry } from './lease-issuer';
 import { recordSignal } from '../../shared/signals';
+import { BACKSTOP_SIGNAL_TYPES, flagRepeatedSignals } from '../../shared/fraud-backstop';
+import { recoveryAwareReply } from '../../shared/authority-state';
 import { heartbeatPayload, renewalPayload } from '../../shared/signing-payloads';
 import { asciiText, int, text } from '../../shared/validation';
 
@@ -138,10 +140,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     if (!installation) {
       fastify.metrics.renewalFailure('UNKNOWN_INSTALLATION');
-      return reply.status(400).send({
-        code: 'UNKNOWN_INSTALLATION',
-        message: 'Installation not found.',
-      });
+      const refusal = await recoveryAwareReply(prisma, { code: 'UNKNOWN_INSTALLATION', message: 'Installation not found.' });
+      return reply.status(refusal.status).send(refusal.body);
     }
 
     // Check if lease exists
@@ -151,10 +151,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     if (!lease) {
       fastify.metrics.renewalFailure('LICENSE_LEASE_INVALID');
-      return reply.status(400).send({
-        code: 'LICENSE_LEASE_INVALID',
-        message: 'Lease not found.',
-      });
+      const refusal = await recoveryAwareReply(prisma, { code: 'LICENSE_LEASE_INVALID', message: 'Lease not found.' });
+      return reply.status(refusal.status).send(refusal.body);
     }
 
     // This request carries no signature, so its refusals are only counted: an event here would let anyone who knows
@@ -165,10 +163,10 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     if (lease.installationId !== installation.id) {
       fastify.metrics.renewalFailure('LEASE_INSTALLATION_MISMATCH');
       fastify.metrics.recordFraud('LEASE_INSTALLATION_MISMATCH', 'CRITICAL');
-      return reply.status(400).send({
-        code: 'LEASE_INSTALLATION_MISMATCH',
-        message: 'Lease does not belong to the requested installation.',
+      const refusal = await recoveryAwareReply(prisma, {
+        code: 'LEASE_INSTALLATION_MISMATCH', message: 'Lease does not belong to the requested installation.',
       });
+      return reply.status(refusal.status).send(refusal.body);
     }
 
     // Check if installation is active (without saying which status: the caller is not authenticated)
@@ -284,10 +282,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     if (!installation) {
       fastify.metrics.renewalFailure('UNKNOWN_INSTALLATION');
-      return reply.status(400).send({
-        code: 'UNKNOWN_INSTALLATION',
-        message: 'Installation not found.',
-      });
+      const refusal = await recoveryAwareReply(prisma, { code: 'UNKNOWN_INSTALLATION', message: 'Installation not found.' });
+      return reply.status(refusal.status).send(refusal.body);
     }
 
     // Verify signature. Anyone can obtain an unsigned challenge, so until the signature verifies the caller is anonymous:
@@ -324,10 +320,14 @@ export async function leasesRoutes(fastify: FastifyInstance) {
           severity: 'CRITICAL',
           metadata: signal.metadata,
         }, { renewalFailure: body.code, fraud: signal.type });
+        if ((BACKSTOP_SIGNAL_TYPES as readonly string[]).includes(signal.type)) {
+          await flagRepeatedSignals(prisma, fastify.metrics, license.id, installation.id);
+        }
       } else {
         fastify.metrics.renewalFailure(body.code);
       }
-      return reply.status(400).send(body);
+      const refusal = await recoveryAwareReply(prisma, body);
+      return reply.status(refusal.status).send(refusal.body);
     };
 
     // Installation status, license status and validity, customer status, current lease and sequence
@@ -492,10 +492,8 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     if (!installation) {
       fastify.metrics.heartbeatFailure('UNKNOWN_INSTALLATION');
-      return reply.status(400).send({
-        code: 'UNKNOWN_INSTALLATION',
-        message: 'Installation not found.',
-      });
+      const refusal = await recoveryAwareReply(prisma, { code: 'UNKNOWN_INSTALLATION', message: 'Installation not found.' });
+      return reply.status(refusal.status).send(refusal.body);
     }
 
     // Verify signature. Until it verifies the caller is anonymous, so a failure is counted, never recorded as an event.
@@ -540,7 +538,17 @@ export async function leasesRoutes(fastify: FastifyInstance) {
 
     const unusable = licenseUnusableReason(installation.license, now, installation.license.customer.status);
     if (unusable) {
-      fastify.metrics.heartbeatFailure(unusable.code);
+      if (unusable.code === 'LICENSE_REVOKED') {
+        await recordSignal(prisma, fastify.metrics, {
+          licenseId: installation.licenseId,
+          installationId: installation.id,
+          type: 'REVOKED_LICENSE_USAGE',
+          severity: 'CRITICAL',
+          metadata: { installationCode: installationId, via: 'heartbeat' },
+        }, { heartbeatFailure: unusable.code, fraud: 'REVOKED_LICENSE_USAGE' });
+      } else {
+        fastify.metrics.heartbeatFailure(unusable.code);
+      }
       return reply.status(400).send(unusable);
     }
 
@@ -548,10 +556,10 @@ export async function leasesRoutes(fastify: FastifyInstance) {
     const currentLease = await currentLeaseOf(prisma, installation.id);
     if (currentLease?.leaseId !== leaseId || currentLease.sequence !== leaseSequence) {
       fastify.metrics.heartbeatFailure('LICENSE_LEASE_INVALID');
-      return reply.status(400).send({
-        code: 'LICENSE_LEASE_INVALID',
-        message: 'Lease is not the current lease of this installation.',
+      const refusal = await recoveryAwareReply(prisma, {
+        code: 'LICENSE_LEASE_INVALID', message: 'Lease is not the current lease of this installation.',
       });
+      return reply.status(refusal.status).send(refusal.body);
     }
 
     // Update installation activity details. Usage is kept on the row, not as one event per heartbeat (decision D3).

@@ -116,6 +116,35 @@ if [ "$HAS_DB" = true ]; then
   fi
 fi
 
+# 2b. Mandatory post-restore safety steps (pre-mortem 4), run against the just-restored database only:
+# a restore can regress every installation's server-side lease sequence below what clients already hold
+# (bumped by a large safety margin so a legitimate renewal is never spuriously rejected as a rollback),
+# and it can make a post-backup installation/license look unknown/invalid to a client that activated or
+# renewed after the backup point. Recovery mode (cleared only by a manual admin action, once any
+# post-backup admin action has been re-applied from an off-box audit-log copy) answers those specific
+# refusals with a temporary code instead, so a client goes GRACE, never BLOCKED, during this window.
+# CREATE TABLE IF NOT EXISTS: a backup taken before this table existed restores an older schema that
+# does not have it yet; this keeps the step idempotent against that case too.
+if [ "$HAS_DB" = true ]; then
+  POST_RESTORE_SQL='
+CREATE TABLE IF NOT EXISTS "authority_state" (
+    "id" INTEGER NOT NULL DEFAULT 1,
+    "recoveryMode" BOOLEAN NOT NULL DEFAULT false,
+    "recoveryModeSetAt" TIMESTAMP(3),
+    CONSTRAINT "authority_state_pkey" PRIMARY KEY ("id")
+);
+UPDATE "installations" SET "lastLeaseSequence" = "lastLeaseSequence" + 100000;
+INSERT INTO "authority_state" ("id", "recoveryMode", "recoveryModeSetAt") VALUES (1, true, now())
+  ON CONFLICT ("id") DO UPDATE SET "recoveryMode" = true, "recoveryModeSetAt" = now();
+'
+  echo "Bumping lease sequences and entering recovery mode..."
+  if [ -n "$CID" ]; then
+    echo "$POST_RESTORE_SQL" | docker exec -i "$CID" psql -U licentia -d licentia -v ON_ERROR_STOP=1 --single-transaction -f -
+  else
+    echo "$POST_RESTORE_SQL" | psql -v ON_ERROR_STOP=1 --single-transaction -f - "$DATABASE_URL"
+  fi
+fi
+
 # 3. Restore signing keys: only the two known files, never overwriting, all-or-nothing
 # (a mismatched or half private/public pair must be impossible).
 KEYS_SKIPPED=false

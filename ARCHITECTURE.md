@@ -1637,6 +1637,9 @@ POST   /v1/admin/installations/:id/block
 
 GET    /v1/admin/events
 GET    /v1/admin/fraud/signals
+
+GET    /v1/admin/authority/recovery-mode
+POST   /v1/admin/authority/recovery-mode/clear
 ```
 
 ---
@@ -1681,6 +1684,7 @@ license.license.update
 license.license.suspend
 license.license.revoke
 license.license.enforce
+license.authority.manage
 license.installation.read
 license.installation.manage
 license.installation.unblock
@@ -1692,11 +1696,13 @@ Role → permissions:
 | Role | Permissions |
 |---|---|
 | `LICENSE_SUPER_ADMIN` | all |
-| `LICENSE_ADMIN` | all except `license.license.revoke` and `license.license.enforce` |
+| `LICENSE_ADMIN` | all except `license.license.revoke`, `license.license.enforce` and `license.authority.manage` |
 | `LICENSE_SUPPORT` | all `*.read` + `license.installation.manage` |
 | `LICENSE_AUDITOR` | all `*.read` |
 
 Unblocking an installation (reactivate from BLOCKED/SUSPICIOUS, deactivate from BLOCKED/SUSPICIOUS) additionally requires `license.installation.unblock` (`LICENSE_SUPER_ADMIN`, `LICENSE_ADMIN`).
+
+`GET /v1/admin/authority/recovery-mode` and `POST /v1/admin/authority/recovery-mode/clear` require `license.authority.manage` (`LICENSE_SUPER_ADMIN` only) — a vendor-operations action, not scoped to any one license (§38).
 
 `PATCH /v1/admin/licenses/:id/enforcement-level` sets the license's sticky `enforcementLevel` claim (`'report' | 'readonly' | 'full'`) and requires `license.license.enforce` (`LICENSE_SUPER_ADMIN` only) — never the general `license.license.update`, so an ordinary `LICENSE_ADMIN` cannot quietly raise a customer's enforcement. It is a dedicated route, not an extension of the general `PATCH /v1/admin/licenses/:id`, because each admin route carries exactly one permission.
 
@@ -2013,6 +2019,8 @@ Examples:
 | Version changed normally | Info | Accept |
 | Same installation active concurrently | Warning/Critical | Investigate |
 
+A server-side backstop (the vendor-side half of clone detection, §29) flags an installation `SUSPICIOUS` once `DUPLICATE_CONCURRENT_INSTALLATION` and `LEASE_SEQUENCE_ROLLBACK` together reach 3 within an hour for it, recorded as a `CRITICAL` `INSTALLATION_FLAGGED_SUSPICIOUS` event. Counted independently from any client-side re-activation window, which a customer who controls the host can reset: a real clone produces one of these two signals on every collision, while a single flaky-network retry produces at most one, so 3 within an hour is already well above normal noise. `SUSPICIOUS` behaves like `DEACTIVATED`/`BLOCKED` for request handling (§32's `DEACTIVATED_INSTALLATION_USAGE`) until an admin reviews and reactivates or blocks it.
+
 Do not block only because:
 
 - Public IP changed
@@ -2125,7 +2133,7 @@ Do not embed:
 
 # 32. Stable error codes
 
-Every refusal from the service is a JSON body `{ "code": "...", "message": "..." }` (validation errors add `errors`). The message is for humans and may change; the `code` is the contract. Refusals on the installation APIs are HTTP 400 whatever the reason, so `qbus-server` MUST classify a response by its `code`, never by its status: treating every non-2xx as temporary keeps a revoked installation in `READ_ONLY` forever instead of `BLOCKED` (§15).
+Every refusal from the service is a JSON body `{ "code": "...", "message": "..." }` (validation errors add `errors`). The message is for humans and may change; the `code` is the contract. Refusals on the installation APIs are HTTP 400, except the 503s below, so `qbus-server` MUST classify a response by its `code`, never by its status: treating every non-2xx as temporary keeps a revoked installation in `READ_ONLY` forever instead of `BLOCKED` (§15).
 
 `tests/unit/error-codes.test.ts` fails when the code can emit a code this section does not list.
 
@@ -2157,6 +2165,7 @@ Handling: **explicit** = license failure, go `BLOCKED`, no offline grace (§15);
 | `FST_ERR_*` | 4xx | Rejected by the HTTP framework before the handler (malformed JSON, unsupported content type, body too large). | client bug |
 | `RATE_LIMIT_EXCEEDED` | 429 | Too many requests from this client. | temporary: back off |
 | `LICENSE_AUTHORITY_UNAVAILABLE` | 503 | Reserved for when the service cannot reach its database or Redis; not emitted yet (those failures are a 500 today). | temporary |
+| `AUTHORITY_RECOVERING` | 503 | Recovery mode (set by `restore.sh` after every restore, cleared only by a manual admin action): downgraded from `UNKNOWN_INSTALLATION`, `LICENSE_KEY_INVALID`, or a `LEASE_*` code, since a restore can make a post-backup installation or license look unknown/invalid (pre-mortem 4). | temporary |
 | any other 5xx | 5xx | Unexpected server failure. Until the public error handler is hardened, a 5xx body may carry an internal message. | temporary |
 
 Only the explicit codes may move an installation to `BLOCKED`. A failed heartbeat changes the license state only through those codes. Before acting on `LICENSE_LEASE_INVALID` after a heartbeat, check for a newer lease from a renewal in flight (§27).
@@ -2403,6 +2412,10 @@ The signing private key backup must be:
 Losing the signing private key prevents issuing leases compatible with the current public key.
 
 Key rotation should be implemented later using key IDs and overlapping verification periods.
+
+## Restoring (pre-mortem 4)
+
+`scripts/restore.sh` restores the database, then, before any traffic resumes: bumps every installation's `lastLeaseSequence` by 100000 (a backup is always from before "now", so a client that renewed since the backup point holds a sequence the restored row no longer reflects — the margin must clear that gap without reaching far enough to look like a rollback itself), and sets `authority_state.recoveryMode` to `true`. Recovery mode downgrades `UNKNOWN_INSTALLATION`, `LICENSE_KEY_INVALID`, and any `LEASE_*` refusal to the temporary `AUTHORITY_RECOVERING` (§32) instead of their normal explicit classification, because a restore can also make an installation or license created after the backup point look unknown or invalid — not just sequence-stale — and that is indistinguishable, from inside this request, from an actual clone or a revoked customer. An operator clears recovery mode (`POST /v1/admin/authority/recovery-mode/clear`, `license.authority.manage`) only after re-applying, from an off-box audit-log copy, any revocation, suspension or `enforcementLevel` change made after the backup point — never automatically.
 
 ---
 
